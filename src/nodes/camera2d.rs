@@ -1,5 +1,5 @@
 use crate::render::Canvas;
-use crate::scene::{Node, NodeContext};
+use crate::scene::{Node, NodeContext, PropType, PropValue, ReflectNode};
 use std::any::Any;
 
 pub struct Camera2D {
@@ -18,6 +18,63 @@ impl Camera2D {
             smoothing_enabled: false,
             smoothing_speed: 5.0,
             is_current: true,
+        }
+    }
+}
+
+impl ReflectNode for Camera2D {
+    fn class_name(&self) -> &str {
+        "Camera2D"
+    }
+
+    fn get_properties(&self) -> Vec<(&'static str, PropType, PropValue)> {
+        vec![
+            ("zoom", PropType::Float, PropValue::Float(self.zoom)),
+            (
+                "smoothing_enabled",
+                PropType::Bool,
+                PropValue::Bool(self.smoothing_enabled),
+            ),
+            (
+                "smoothing_speed",
+                PropType::Float,
+                PropValue::Float(self.smoothing_speed),
+            ),
+            (
+                "is_current",
+                PropType::Bool,
+                PropValue::Bool(self.is_current),
+            ),
+        ]
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), String> {
+        match name {
+            "zoom" => {
+                self.zoom = value
+                    .as_float()
+                    .ok_or_else(|| "zoom must be Float".to_string())?;
+                Ok(())
+            }
+            "smoothing_enabled" => {
+                self.smoothing_enabled = value
+                    .as_bool()
+                    .ok_or_else(|| "smoothing_enabled must be Bool".to_string())?;
+                Ok(())
+            }
+            "smoothing_speed" => {
+                self.smoothing_speed = value
+                    .as_float()
+                    .ok_or_else(|| "smoothing_speed must be Float".to_string())?;
+                Ok(())
+            }
+            "is_current" => {
+                self.is_current = value
+                    .as_bool()
+                    .ok_or_else(|| "is_current must be Bool".to_string())?;
+                Ok(())
+            }
+            _ => Err(format!("Unknown property '{}' for Camera2D", name)),
         }
     }
 }
@@ -57,5 +114,13 @@ impl Node for Camera2D {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn as_reflect(&self) -> Option<&dyn ReflectNode> {
+        Some(self)
+    }
+
+    fn as_reflect_mut(&mut self) -> Option<&mut dyn ReflectNode> {
+        Some(self)
     }
 }

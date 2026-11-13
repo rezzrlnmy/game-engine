@@ -2,10 +2,12 @@ use crate::core::{SignalArg, SignalBus, Time};
 use crate::input::{InputEvent, InputMap};
 use crate::math::Vec2;
 use crate::render::Canvas;
+use crate::scene::reflect::ReflectNode;
 use crate::scene::tree::SceneTree;
+use serde::{Deserialize, Serialize};
 use std::any::Any;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
 
 pub struct NodeContext<'a> {
@@ -117,4 +119,62 @@ pub trait Node: Any {
 
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    fn as_reflect(&self) -> Option<&dyn ReflectNode> {
+        None
+    }
+
+    fn as_reflect_mut(&mut self) -> Option<&mut dyn ReflectNode> {
+        None
+    }
+}
+
+impl Node for Box<dyn Node> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn set_name(&mut self, name: &str) {
+        (**self).set_name(name);
+    }
+
+    fn enter_tree(&mut self, ctx: &mut NodeContext) {
+        (**self).enter_tree(ctx);
+    }
+
+    fn ready(&mut self, ctx: &mut NodeContext) {
+        (**self).ready(ctx);
+    }
+
+    fn process(&mut self, ctx: &mut NodeContext, delta: f32) {
+        (**self).process(ctx, delta);
+    }
+
+    fn physics_process(&mut self, ctx: &mut NodeContext, delta: f32) {
+        (**self).physics_process(ctx, delta);
+    }
+
+    fn draw(&mut self, ctx: &mut NodeContext, canvas: &mut Canvas) {
+        (**self).draw(ctx, canvas);
+    }
+
+    fn input(&mut self, ctx: &mut NodeContext, event: &InputEvent) {
+        (**self).input(ctx, event);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        (**self).as_any()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        (**self).as_any_mut()
+    }
+
+    fn as_reflect(&self) -> Option<&dyn ReflectNode> {
+        (**self).as_reflect()
+    }
+
+    fn as_reflect_mut(&mut self) -> Option<&mut dyn ReflectNode> {
+        (**self).as_reflect_mut()
+    }
 }

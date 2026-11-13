@@ -1,6 +1,7 @@
 use super::Vec2;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Rect2 {
     pub position: Vec2,
     pub size: Vec2,

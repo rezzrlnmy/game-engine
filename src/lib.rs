@@ -12,6 +12,9 @@ pub mod prelude {
     pub use crate::math::{Rect2, Transform2D, Vec2};
     pub use crate::nodes::{Area2D, Camera2D, CharacterBody2D, Label, Node2D, Sprite2D, Timer};
     pub use crate::physics::{check_collision, CollisionInfo, Shape2D};
-    pub use crate::render::{save_as_ppm, Canvas, Color, TerminalRenderer, WindowManager};
-    pub use crate::scene::{Node, NodeContext, NodeEntry, NodeId, NodePath, SceneTree};
+    pub use crate::render::{save_as_ppm, Canvas, Color, TerminalRenderer, Texture, WindowManager};
+    pub use crate::scene::{
+        Node, NodeContext, NodeEntry, NodeId, NodePath, NodeRegistry, PropType, PropValue,
+        ReflectNode, SceneSerializer, SceneTree,
+    };
 }

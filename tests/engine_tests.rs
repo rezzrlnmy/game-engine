@@ -168,3 +168,271 @@ fn test_character_body_move_and_slide() {
     // Vertical velocity should have been resolved/stopped
     assert!(body.velocity.y <= 0.01);
 }
+
+#[test]
+fn test_scene_serialization_roundtrip() {
+    let mut tree = SceneTree::new();
+    let root_id = tree.set_root(Node2D::new("Root"));
+    tree.set_position(root_id, Vec2::new(10.0, 20.0));
+    tree.set_rotation(root_id, 0.5);
+    tree.set_scale(root_id, Vec2::new(1.5, 1.5));
+    tree.set_z_index(root_id, 1);
+
+    let mut sprite = Sprite2D::new(
+        "PlayerSprite",
+        Vec2::new(64.0, 48.0),
+        Color::rgba(255, 100, 50, 200),
+    );
+    sprite.offset = Vec2::new(2.0, -3.0);
+    sprite.centered = false;
+    let sprite_id = tree.add_child(root_id, sprite).unwrap();
+    tree.set_position(sprite_id, Vec2::new(50.0, 100.0));
+
+    let mut camera = Camera2D::new("Camera");
+    camera.zoom = 2.5;
+    camera.smoothing_enabled = true;
+    camera.smoothing_speed = 8.0;
+    camera.is_current = true;
+    let camera_id = tree.add_child(sprite_id, camera).unwrap();
+    tree.set_position(camera_id, Vec2::new(0.0, 5.0));
+
+    let mut area = Area2D::new(
+        "HurtBox",
+        Shape2D::Rect(Rect2::from_xywh(-12.0, -12.0, 24.0, 24.0)),
+    );
+    area.debug_draw = true;
+    area.debug_color = Color::rgba(200, 50, 50, 180);
+    let area_id = tree.add_child(root_id, area).unwrap();
+    tree.set_position(area_id, Vec2::new(120.0, 80.0));
+
+    let json_orig = SceneSerializer::save_to_string(&tree).expect("Failed to serialize tree");
+
+    let restored_tree =
+        SceneSerializer::load_from_string(&json_orig).expect("Failed to deserialize tree");
+    let json_restored =
+        SceneSerializer::save_to_string(&restored_tree).expect("Failed to re-serialize tree");
+
+    assert_eq!(
+        json_orig, json_restored,
+        "Serialized JSONs must match exactly"
+    );
+
+    // Verify node entries & properties
+    assert_eq!(restored_tree.root_id(), Some(root_id));
+    assert_eq!(restored_tree.node_count(), 4);
+
+    let restored_root = restored_tree.get_entry(root_id).unwrap();
+    assert_eq!(restored_root.name, "Root");
+    assert_eq!(restored_root.local_transform.origin, Vec2::new(10.0, 20.0));
+    assert_eq!(restored_root.local_transform.rotation, 0.5);
+    assert_eq!(restored_root.local_transform.scale, Vec2::new(1.5, 1.5));
+    assert_eq!(restored_root.z_index, 1);
+    assert_eq!(restored_root.children, vec![sprite_id, area_id]);
+
+    let restored_sprite_entry = restored_tree.get_entry(sprite_id).unwrap();
+    assert_eq!(restored_sprite_entry.name, "PlayerSprite");
+    assert_eq!(restored_sprite_entry.parent, Some(root_id));
+    assert_eq!(restored_sprite_entry.children, vec![camera_id]);
+    assert_eq!(
+        restored_sprite_entry.local_transform.origin,
+        Vec2::new(50.0, 100.0)
+    );
+    let sprite_reflect = restored_sprite_entry.node.borrow();
+    let sprite_ref = sprite_reflect.as_reflect().unwrap();
+    assert_eq!(
+        sprite_ref.get_property("size"),
+        Some(PropValue::Vec2(Vec2::new(64.0, 48.0)))
+    );
+    assert_eq!(
+        sprite_ref.get_property("color"),
+        Some(PropValue::Color(Color::rgba(255, 100, 50, 200)))
+    );
+    assert_eq!(
+        sprite_ref.get_property("offset"),
+        Some(PropValue::Vec2(Vec2::new(2.0, -3.0)))
+    );
+    assert_eq!(
+        sprite_ref.get_property("centered"),
+        Some(PropValue::Bool(false))
+    );
+
+    let restored_cam_entry = restored_tree.get_entry(camera_id).unwrap();
+    assert_eq!(restored_cam_entry.parent, Some(sprite_id));
+    let cam_reflect = restored_cam_entry.node.borrow();
+    let cam_ref = cam_reflect.as_reflect().unwrap();
+    assert_eq!(cam_ref.get_property("zoom"), Some(PropValue::Float(2.5)));
+    assert_eq!(
+        cam_ref.get_property("smoothing_enabled"),
+        Some(PropValue::Bool(true))
+    );
+    assert_eq!(
+        cam_ref.get_property("smoothing_speed"),
+        Some(PropValue::Float(8.0))
+    );
+    assert_eq!(
+        cam_ref.get_property("is_current"),
+        Some(PropValue::Bool(true))
+    );
+
+    let restored_area_entry = restored_tree.get_entry(area_id).unwrap();
+    assert_eq!(restored_area_entry.parent, Some(root_id));
+    let area_reflect = restored_area_entry.node.borrow();
+    let area_ref = area_reflect.as_reflect().unwrap();
+    assert_eq!(
+        area_ref.get_property("shape"),
+        Some(PropValue::Shape(Shape2D::Rect(Rect2::from_xywh(
+            -12.0, -12.0, 24.0, 24.0
+        ))))
+    );
+    assert_eq!(
+        area_ref.get_property("debug_draw"),
+        Some(PropValue::Bool(true))
+    );
+    assert_eq!(
+        area_ref.get_property("debug_color"),
+        Some(PropValue::Color(Color::rgba(200, 50, 50, 180)))
+    );
+}
+
+#[test]
+fn test_texture_loading_and_blitting() {
+    // 1. Create a 16x16 Texture with 4 8x8 quadrants:
+    // Top-Left: Solid Red (255, 0, 0, 255)
+    // Top-Right: Transparent (0, 0, 0, 0)
+    // Bottom-Left: Semi-transparent Blue (0, 0, 255, 128)
+    // Bottom-Right: Solid Green (0, 255, 0, 255)
+    let width = 16;
+    let height = 16;
+    let mut pixels = vec![0u32; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            let color = match (x < 8, y < 8) {
+                (true, true) => Color::rgba(255, 0, 0, 255),      // Top-Left
+                (false, true) => Color::rgba(0, 0, 0, 0),          // Top-Right
+                (true, false) => Color::rgba(0, 0, 255, 128),     // Bottom-Left
+                (false, false) => Color::rgba(0, 255, 0, 255),    // Bottom-Right
+            };
+            pixels[idx] = ((color.a as u32) << 24)
+                | ((color.r as u32) << 16)
+                | ((color.g as u32) << 8)
+                | (color.b as u32);
+        }
+    }
+    let orig_tex = Texture::new(width, height, pixels);
+
+    // 2. Encode to PNG bytes and reload via Texture::from_png_bytes
+    let png_bytes = orig_tex.to_png_bytes().expect("PNG encoding failed");
+    assert!(!png_bytes.is_empty());
+    let loaded_tex = Texture::from_png_bytes(&png_bytes).expect("PNG decoding failed");
+    assert_eq!(loaded_tex.width, 16);
+    assert_eq!(loaded_tex.height, 16);
+
+    // 3. Render onto a 32x32 white canvas at (4, 4)
+    let mut canvas = Canvas::new(32, 32);
+    canvas.clear(Color::WHITE);
+    canvas.draw_texture(
+        &loaded_tex,
+        Rect2::from_xywh(4.0, 4.0, 16.0, 16.0),
+        None,
+        Color::WHITE,
+    );
+
+    // Verify background untouched
+    assert_eq!(canvas.get_pixel(0, 0), Color::WHITE);
+    assert_eq!(canvas.get_pixel(31, 31), Color::WHITE);
+
+    // Verify Top-Left solid Red at (4 + 2, 4 + 2) = (6, 6)
+    assert_eq!(canvas.get_pixel(6, 6), Color::rgb(255, 0, 0));
+
+    // Verify Top-Right transparent at (4 + 10, 4 + 2) = (14, 6) is unchanged white
+    assert_eq!(canvas.get_pixel(14, 6), Color::WHITE);
+
+    // Verify Bottom-Left alpha blended Blue (0, 0, 255, 128) over White
+    let expected_blend = Color::rgba(0, 0, 255, 128).blend(Color::WHITE);
+    assert_eq!(canvas.get_pixel(6, 14), expected_blend);
+
+    // Verify Bottom-Right solid Green at (4 + 10, 4 + 10) = (14, 14)
+    assert_eq!(canvas.get_pixel(14, 14), Color::rgb(0, 255, 0));
+}
+
+#[test]
+fn test_play_stop_snapshot_validation() {
+    // Pre-validasi Play/Stop (risiko Hermes #2):
+    // Serialize SceneTree ke JSON in-memory -> simulasi physics 300 frame + hapus node -> restore dari JSON -> assert semua properti + struktur tree identik dengan baseline.
+    let mut tree = SceneTree::new();
+    let root_id = tree.set_root(Node2D::new("World"));
+
+    let mut player = CharacterBody2D::new(
+        "Player",
+        Shape2D::Rect(Rect2::from_xywh(-8.0, -8.0, 16.0, 16.0)),
+    );
+    player.velocity = Vec2::new(10.0, 20.0);
+    player.debug_draw = true;
+    let player_id = tree.add_child(root_id, player).unwrap();
+    tree.set_position(player_id, Vec2::new(50.0, 50.0));
+
+    let mut camera = Camera2D::new("PlayerCamera");
+    camera.zoom = 1.5;
+    let _cam_id = tree.add_child(player_id, camera).unwrap();
+
+    let coin = Sprite2D::new("CoinItem", Vec2::new(16.0, 16.0), Color::YELLOW);
+    let coin_id = tree.add_child(root_id, coin).unwrap();
+    tree.set_position(coin_id, Vec2::new(80.0, 80.0));
+
+    let timer = Timer::new("SpawnTimer", 3.0);
+    let _timer_id = tree.add_child(root_id, timer).unwrap();
+
+    // 1. Snapshot baseline scene to JSON
+    let baseline_json = SceneSerializer::save_to_string(&tree).expect("Save baseline failed");
+    let baseline_node_count = tree.node_count();
+
+    // 2. Simulate physics for 300 frames & mutate tree during play
+    let input = InputMap::new();
+    let mut time = Time::new();
+    let mut signals = SignalBus::new();
+
+    for frame in 0..300 {
+        time.update();
+        // Move player around dynamically
+        let current_pos = tree.get_position(player_id);
+        tree.set_position(
+            player_id,
+            current_pos + Vec2::new(1.0, 0.5),
+        );
+        tree.physics_process(&input, &time, &mut signals, 0.01667);
+
+        // At frame 100, delete the coin node
+        if frame == 100 {
+            tree.queue_free(coin_id);
+        }
+    }
+    tree.flush_deferred();
+
+    // 3. Confirm active tree was mutated and coin is gone
+    assert_eq!(tree.node_count(), baseline_node_count - 1);
+    assert!(tree.get_entry(coin_id).is_none());
+    assert_ne!(tree.get_position(player_id), Vec2::new(50.0, 50.0));
+
+    // 4. Stop / Restore from baseline snapshot
+    let restored_tree =
+        SceneSerializer::load_from_string(&baseline_json).expect("Restore snapshot failed");
+    let restored_json =
+        SceneSerializer::save_to_string(&restored_tree).expect("Serialize restored failed");
+
+    // 5. Assert 100% identity with baseline
+    assert_eq!(
+        restored_json, baseline_json,
+        "Restored scene JSON must be identical to baseline snapshot"
+    );
+    assert_eq!(restored_tree.node_count(), baseline_node_count);
+    assert!(
+        restored_tree.get_entry(coin_id).is_some(),
+        "Deleted node must be restored"
+    );
+    assert_eq!(
+        restored_tree.get_position(player_id),
+        Vec2::new(50.0, 50.0),
+        "Player position must return to baseline"
+    );
+}

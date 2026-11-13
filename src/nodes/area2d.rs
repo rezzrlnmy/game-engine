@@ -2,7 +2,7 @@ use crate::core::SignalArg;
 use crate::math::Rect2;
 use crate::physics::Shape2D;
 use crate::render::{Canvas, Color};
-use crate::scene::{Node, NodeContext, NodeId};
+use crate::scene::{Node, NodeContext, NodeId, PropType, PropValue, ReflectNode};
 use std::any::Any;
 use std::collections::HashSet;
 
@@ -52,6 +52,52 @@ impl Area2D {
     }
 }
 
+impl ReflectNode for Area2D {
+    fn class_name(&self) -> &str {
+        "Area2D"
+    }
+
+    fn get_properties(&self) -> Vec<(&'static str, PropType, PropValue)> {
+        vec![
+            ("shape", PropType::Shape, PropValue::Shape(self.shape)),
+            (
+                "debug_draw",
+                PropType::Bool,
+                PropValue::Bool(self.debug_draw),
+            ),
+            (
+                "debug_color",
+                PropType::Color,
+                PropValue::Color(self.debug_color),
+            ),
+        ]
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), String> {
+        match name {
+            "shape" => {
+                self.shape = value
+                    .as_shape()
+                    .ok_or_else(|| "shape must be Shape2D".to_string())?;
+                Ok(())
+            }
+            "debug_draw" => {
+                self.debug_draw = value
+                    .as_bool()
+                    .ok_or_else(|| "debug_draw must be Bool".to_string())?;
+                Ok(())
+            }
+            "debug_color" => {
+                self.debug_color = value
+                    .as_color()
+                    .ok_or_else(|| "debug_color must be Color".to_string())?;
+                Ok(())
+            }
+            _ => Err(format!("Unknown property '{}' for Area2D", name)),
+        }
+    }
+}
+
 impl Node for Area2D {
     fn name(&self) -> &str {
         &self.name
@@ -96,5 +142,13 @@ impl Node for Area2D {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn as_reflect(&self) -> Option<&dyn ReflectNode> {
+        Some(self)
+    }
+
+    fn as_reflect_mut(&mut self) -> Option<&mut dyn ReflectNode> {
+        Some(self)
     }
 }

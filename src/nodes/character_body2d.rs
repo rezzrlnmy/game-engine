@@ -1,7 +1,7 @@
 use crate::math::{Rect2, Vec2};
 use crate::physics::{check_collision, Shape2D};
 use crate::render::{Canvas, Color};
-use crate::scene::{Node, NodeContext};
+use crate::scene::{Node, NodeContext, PropType, PropValue, ReflectNode};
 use std::any::Any;
 
 pub struct CharacterBody2D {
@@ -76,6 +76,85 @@ impl CharacterBody2D {
     }
 }
 
+impl ReflectNode for CharacterBody2D {
+    fn class_name(&self) -> &str {
+        "CharacterBody2D"
+    }
+
+    fn get_properties(&self) -> Vec<(&'static str, PropType, PropValue)> {
+        vec![
+            (
+                "velocity",
+                PropType::Vec2,
+                PropValue::Vec2(self.velocity),
+            ),
+            ("shape", PropType::Shape, PropValue::Shape(self.shape)),
+            (
+                "debug_draw",
+                PropType::Bool,
+                PropValue::Bool(self.debug_draw),
+            ),
+            (
+                "is_on_floor",
+                PropType::Bool,
+                PropValue::Bool(self.is_on_floor),
+            ),
+            (
+                "is_on_wall",
+                PropType::Bool,
+                PropValue::Bool(self.is_on_wall),
+            ),
+            (
+                "is_on_ceiling",
+                PropType::Bool,
+                PropValue::Bool(self.is_on_ceiling),
+            ),
+        ]
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), String> {
+        match name {
+            "velocity" => {
+                self.velocity = value
+                    .as_vec2()
+                    .ok_or_else(|| "velocity must be Vec2".to_string())?;
+                Ok(())
+            }
+            "shape" => {
+                self.shape = value
+                    .as_shape()
+                    .ok_or_else(|| "shape must be Shape2D".to_string())?;
+                Ok(())
+            }
+            "debug_draw" => {
+                self.debug_draw = value
+                    .as_bool()
+                    .ok_or_else(|| "debug_draw must be Bool".to_string())?;
+                Ok(())
+            }
+            "is_on_floor" => {
+                self.is_on_floor = value
+                    .as_bool()
+                    .ok_or_else(|| "is_on_floor must be Bool".to_string())?;
+                Ok(())
+            }
+            "is_on_wall" => {
+                self.is_on_wall = value
+                    .as_bool()
+                    .ok_or_else(|| "is_on_wall must be Bool".to_string())?;
+                Ok(())
+            }
+            "is_on_ceiling" => {
+                self.is_on_ceiling = value
+                    .as_bool()
+                    .ok_or_else(|| "is_on_ceiling must be Bool".to_string())?;
+                Ok(())
+            }
+            _ => Err(format!("Unknown property '{}' for CharacterBody2D", name)),
+        }
+    }
+}
+
 impl Node for CharacterBody2D {
     fn name(&self) -> &str {
         &self.name
@@ -120,5 +199,13 @@ impl Node for CharacterBody2D {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn as_reflect(&self) -> Option<&dyn ReflectNode> {
+        Some(self)
+    }
+
+    fn as_reflect_mut(&mut self) -> Option<&mut dyn ReflectNode> {
+        Some(self)
     }
 }

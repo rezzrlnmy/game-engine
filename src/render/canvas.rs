@@ -1,7 +1,9 @@
 use super::font::get_glyph;
+use super::texture::Texture;
 use crate::math::{Rect2, Vec2};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -250,6 +252,68 @@ impl Canvas {
                 }
             }
             cur_x += (8 * scale) as i32;
+        }
+    }
+
+    pub fn draw_texture(
+        &mut self,
+        texture: &Texture,
+        dest: Rect2,
+        src: Option<Rect2>,
+        tint: Color,
+    ) {
+        if dest.size.x <= 0.0 || dest.size.y <= 0.0 || texture.width == 0 || texture.height == 0 {
+            return;
+        }
+
+        let src_rect = src.unwrap_or_else(|| {
+            Rect2::from_xywh(0.0, 0.0, texture.width as f32, texture.height as f32)
+        });
+
+        if src_rect.size.x <= 0.0 || src_rect.size.y <= 0.0 {
+            return;
+        }
+
+        let x_start = (dest.position.x.round() as i32).max(0);
+        let x_end = ((dest.position.x + dest.size.x).round() as i32).min(self.width as i32);
+        let y_start = (dest.position.y.round() as i32).max(0);
+        let y_end = ((dest.position.y + dest.size.y).round() as i32).min(self.height as i32);
+
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+
+        let inv_dest_w = 1.0 / dest.size.x;
+        let inv_dest_h = 1.0 / dest.size.y;
+
+        for dy in y_start..y_end {
+            let v = ((dy as f32 - dest.position.y) * inv_dest_h).clamp(0.0, 1.0);
+            let tex_y = (src_rect.position.y + v * src_rect.size.y).floor() as i32;
+            let tex_y = tex_y.clamp(0, texture.height as i32 - 1) as usize;
+            let row_offset = tex_y * texture.width;
+
+            for dx in x_start..x_end {
+                let u = ((dx as f32 - dest.position.x) * inv_dest_w).clamp(0.0, 1.0);
+                let tex_x = (src_rect.position.x + u * src_rect.size.x).floor() as i32;
+                let tex_x = tex_x.clamp(0, texture.width as i32 - 1) as usize;
+
+                let tex_pixel = texture.pixels[row_offset + tex_x];
+                let tex_a = ((tex_pixel >> 24) & 0xFF) as u8;
+                if tex_a == 0 {
+                    continue;
+                }
+
+                let tex_r = ((tex_pixel >> 16) & 0xFF) as u8;
+                let tex_g = ((tex_pixel >> 8) & 0xFF) as u8;
+                let tex_b = (tex_pixel & 0xFF) as u8;
+
+                let r = ((tex_r as u16 * tint.r as u16) / 255) as u8;
+                let g = ((tex_g as u16 * tint.g as u16) / 255) as u8;
+                let b = ((tex_b as u16 * tint.b as u16) / 255) as u8;
+                let a = ((tex_a as u16 * tint.a as u16) / 255) as u8;
+
+                self.set_pixel(dx, dy, Color::rgba(r, g, b, a));
+            }
         }
     }
 }

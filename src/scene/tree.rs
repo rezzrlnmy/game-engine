@@ -45,6 +45,43 @@ impl SceneTree {
         Self::default()
     }
 
+    pub fn from_parts(
+        next_id: u64,
+        root: Option<NodeId>,
+        nodes: HashMap<NodeId, NodeEntry>,
+    ) -> Self {
+        Self {
+            next_id,
+            root,
+            nodes,
+            pending_free: Vec::new(),
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn nodes(&self) -> &HashMap<NodeId, NodeEntry> {
+        &self.nodes
+    }
+
+    pub fn nodes_mut(&mut self) -> &mut HashMap<NodeId, NodeEntry> {
+        &mut self.nodes
+    }
+
+    pub fn get_entry(&self, id: NodeId) -> Option<&NodeEntry> {
+        self.nodes.get(&id)
+    }
+
+    pub fn get_entry_mut(&mut self, id: NodeId) -> Option<&mut NodeEntry> {
+        self.nodes.get_mut(&id)
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     pub fn set_root<N: Node + 'static>(&mut self, node: N) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id += 1;

@@ -1,6 +1,7 @@
 use crate::math::Rect2;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Shape2D {
     Rect(Rect2),
     Circle { radius: f32 },
