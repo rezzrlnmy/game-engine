@@ -1,4 +1,6 @@
-use crate::input::{InputEvent, Key, MouseButton};
+use crate::input::InputEvent;
+#[cfg(feature = "window")]
+use crate::input::{Key, MouseButton};
 use crate::render::canvas::Canvas;
 
 #[cfg(feature = "window")]
@@ -7,8 +9,11 @@ use minifb::{Window, WindowOptions};
 pub struct WindowManager {
     #[cfg(feature = "window")]
     window: Option<Window>,
+    #[allow(dead_code)]
     title: String,
+    #[allow(dead_code)]
     width: usize,
+    #[allow(dead_code)]
     height: usize,
 }
 
@@ -73,6 +78,7 @@ impl WindowManager {
     }
 
     pub fn poll_events(&mut self) -> Vec<InputEvent> {
+        #[allow(unused_mut)]
         let mut events = Vec::new();
         #[cfg(feature = "window")]
         {

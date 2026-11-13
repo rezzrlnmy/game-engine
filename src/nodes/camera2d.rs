@@ -93,7 +93,7 @@ impl Node for Camera2D {
     }
 
     fn draw(&mut self, ctx: &mut NodeContext, canvas: &mut Canvas) {
-        if !self.is_current {
+        if !self.is_current || canvas.camera_override.is_some() {
             return;
         }
 

@@ -75,6 +75,7 @@ pub struct Canvas {
     pub buffer: Vec<u32>,
     pub camera_offset: Vec2,
     pub camera_zoom: f32,
+    pub camera_override: Option<(Vec2, f32)>,
 }
 
 impl Canvas {
@@ -85,13 +86,49 @@ impl Canvas {
             buffer: vec![0; width * height],
             camera_offset: Vec2::ZERO,
             camera_zoom: 1.0,
+            camera_override: None,
         }
+    }
+
+    pub fn set_camera_override(&mut self, offset: Vec2, zoom: f32) {
+        self.camera_offset = offset;
+        self.camera_zoom = zoom;
+        self.camera_override = Some((offset, zoom));
+    }
+
+    pub fn clear_camera_override(&mut self) {
+        self.camera_override = None;
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
         self.width = width;
         self.height = height;
         self.buffer.resize(width * height, 0);
+    }
+
+    #[inline]
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.width * self.height * 4];
+        self.copy_to_rgba8(&mut out);
+        out
+    }
+
+    #[inline]
+    pub fn copy_to_rgba8(&self, out: &mut Vec<u8>) {
+        let req_len = self.width * self.height * 4;
+        if out.len() != req_len {
+            out.resize(req_len, 0);
+        }
+        for (i, &pixel) in self.buffer.iter().enumerate() {
+            let r = ((pixel >> 16) & 0xFF) as u8;
+            let g = ((pixel >> 8) & 0xFF) as u8;
+            let b = (pixel & 0xFF) as u8;
+            let idx = i * 4;
+            out[idx] = r;
+            out[idx + 1] = g;
+            out[idx + 2] = b;
+            out[idx + 3] = 255;
+        }
     }
 
     #[inline]

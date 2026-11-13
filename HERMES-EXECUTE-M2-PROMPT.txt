@@ -1,0 +1,19 @@
+Kamu adalah Hermes, author Nodus Engine di /root/workspace/nodus-engine.
+
+Konteks: M1 SELESAI dan sudah di-review rlnmy (lolos: cargo test 9/9, headless 300 frame exit 0). Baca BRIEF-FINAL.md di repo ini — itu spesifikasi yang mengikat.
+
+TUGAS: eksekusi MILESTONE M2 SAJA dari BRIEF-FINAL.md:
+- Binary baru nodus-editor (src/bin/editor.rs atau feature editor).
+- Layout dock: Hierarchy (kiri), Inspector (kanan), Asset Browser (bawah), Viewport (tengah), Toolbar (atas).
+- Software Canvas Nodus tampil sebagai tekstur interaktif 60 FPS di central panel egui.
+- Editor camera controls (klik tengah/pan, mouse wheel/zoom) independen dari kamera gameplay.
+- Toolbar Play/Pause/Stop + snapshot isolation dari M1.
+- Resolusi render software internal dipertahankan rendah (320x240 atau 640x360), texture filter nearest-neighbor.
+
+CATATAN PENTING (bug dari QA device rezz): user menjalankan demo di PC Linux Wayland dan kena error "Failed to load the compositor keymap: Compositor sent an unterminated keymap" — window tetap jalan dan render 59 FPS, tapi keyboard kemungkinan mati. Pastikan editor (eframe/winit) TIDAK mati/crash kalau keymap Wayland gagal dimuat — tangani dengan graceful (fallback), jangan biarkan satu error keymap membunuh window. VPS ini headless (tanpa display): untuk mengetes GUI, pakai Xvfb (xvfb-run) bila tersedia; kalau tidak bisa, jelaskan di laporan apa yang sudah dites headless dan apa yang butuh QA visual di PC rezz.
+
+ATURAN:
+- Jangan sentuh milestone lain (M3-M5). Jangan rusak: 6 test lama + 3 test M1 (total 9), mode headless + terminal ANSI, demo main.rs, examples/flappy_rust.rs.
+- Core nodus_engine tetap bebas dependensi GUI.
+- Setelah M2 selesai: cargo test (harus hijau semua 9+), cargo run --release -- --headless --frames=300 (harus exit 0), lalu commit dengan pesan jelas. Print tepat: M2-DONE
+- Lalu BERHENTI. Jangan lanjut M3. rlnmy akan review M2 dulu sebelum memerintahkan milestone berikutnya.

@@ -436,3 +436,46 @@ fn test_play_stop_snapshot_validation() {
         "Player position must return to baseline"
     );
 }
+
+#[test]
+fn test_editor_camera_isolation() {
+    // Acceptance M2: pan/zoom editor tidak memengaruhi kamera gameplay
+    let mut tree = SceneTree::new();
+    let root_id = tree.set_root(Node2D::new("World"));
+
+    let mut cam = Camera2D::new("GameplayCamera");
+    cam.zoom = 2.0;
+    let cam_id = tree.add_child(root_id, cam).unwrap();
+    tree.set_position(cam_id, Vec2::new(100.0, 50.0));
+
+    let mut canvas = Canvas::new(320, 240);
+    let input = InputMap::new();
+    let time = Time::new();
+    let mut signals = SignalBus::new();
+
+    // 1. In gameplay mode (no override), Camera2D sets canvas camera to (100, 50) and zoom 2.0
+    canvas.clear_camera_override();
+    tree.draw(&input, &time, &mut signals, &mut canvas);
+    assert_eq!(canvas.camera_offset, Vec2::new(100.0, 50.0));
+    assert_eq!(canvas.camera_zoom, 2.0);
+
+    // 2. In editor mode with editor camera (pan to 400, 300; zoom 0.5)
+    let editor_cam_offset = Vec2::new(400.0, 300.0);
+    let editor_cam_zoom = 0.5;
+    canvas.set_camera_override(editor_cam_offset, editor_cam_zoom);
+
+    tree.draw(&input, &time, &mut signals, &mut canvas);
+
+    // Canvas should reflect editor camera
+    assert_eq!(canvas.camera_offset, editor_cam_offset);
+    assert_eq!(canvas.camera_zoom, editor_cam_zoom);
+
+    // Crucially: GameplayCamera node in the scene tree remains 100% untouched
+    let entry = tree.get_entry(cam_id).unwrap();
+    assert_eq!(entry.local_transform.origin, Vec2::new(100.0, 50.0));
+    let node_ref = entry.node.borrow();
+    let reflect = node_ref.as_reflect().unwrap();
+    let props = reflect.get_properties();
+    let zoom_prop = props.iter().find(|(name, _, _)| *name == "zoom").unwrap();
+    assert_eq!(zoom_prop.2.as_float(), Some(2.0));
+}
