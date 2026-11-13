@@ -1,0 +1,255 @@
+use super::font::get_glyph;
+use crate::math::{Rect2, Vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const BLACK: Color = Color::rgb(0, 0, 0);
+    pub const WHITE: Color = Color::rgb(255, 255, 255);
+    pub const RED: Color = Color::rgb(235, 64, 52);
+    pub const GREEN: Color = Color::rgb(52, 235, 116);
+    pub const BLUE: Color = Color::rgb(52, 137, 235);
+    pub const YELLOW: Color = Color::rgb(255, 230, 0);
+    pub const CYAN: Color = Color::rgb(0, 230, 255);
+    pub const MAGENTA: Color = Color::rgb(230, 0, 255);
+    pub const GRAY: Color = Color::rgb(128, 128, 128);
+    pub const DARK_GRAY: Color = Color::rgb(40, 44, 52);
+    pub const LIGHT_GRAY: Color = Color::rgb(200, 200, 200);
+    pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
+
+    #[inline]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    #[inline]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    #[inline]
+    pub const fn hex(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xFF) as u8,
+            g: ((hex >> 8) & 0xFF) as u8,
+            b: (hex & 0xFF) as u8,
+            a: 255,
+        }
+    }
+
+    #[inline]
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    #[inline]
+    pub fn blend(self, bg: Color) -> Color {
+        if self.a == 255 {
+            return self;
+        }
+        if self.a == 0 {
+            return bg;
+        }
+        let alpha = self.a as f32 / 255.0;
+        let inv_alpha = 1.0 - alpha;
+        Color {
+            r: (self.r as f32 * alpha + bg.r as f32 * inv_alpha) as u8,
+            g: (self.g as f32 * alpha + bg.g as f32 * inv_alpha) as u8,
+            b: (self.b as f32 * alpha + bg.b as f32 * inv_alpha) as u8,
+            a: 255,
+        }
+    }
+}
+
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub buffer: Vec<u32>,
+    pub camera_offset: Vec2,
+    pub camera_zoom: f32,
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            buffer: vec![0; width * height],
+            camera_offset: Vec2::ZERO,
+            camera_zoom: 1.0,
+        }
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.buffer.resize(width * height, 0);
+    }
+
+    #[inline]
+    pub fn clear(&mut self, color: Color) {
+        let val = color.to_u32();
+        self.buffer.fill(val);
+    }
+
+    #[inline]
+    pub fn world_to_screen(&self, world_pos: Vec2) -> Vec2 {
+        let center = Vec2::new(self.width as f32 * 0.5, self.height as f32 * 0.5);
+        (world_pos - self.camera_offset) * self.camera_zoom + center
+    }
+
+    #[inline]
+    pub fn screen_to_world(&self, screen_pos: Vec2) -> Vec2 {
+        let center = Vec2::new(self.width as f32 * 0.5, self.height as f32 * 0.5);
+        (screen_pos - center) / self.camera_zoom + self.camera_offset
+    }
+
+    #[inline]
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: Color) {
+        if x >= 0 && (x as usize) < self.width && y >= 0 && (y as usize) < self.height {
+            let idx = y as usize * self.width + x as usize;
+            if color.a == 255 {
+                self.buffer[idx] = color.to_u32();
+            } else {
+                let current = Color::hex(self.buffer[idx]);
+                self.buffer[idx] = color.blend(current).to_u32();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: i32, y: i32) -> Color {
+        if x >= 0 && (x as usize) < self.width && y >= 0 && (y as usize) < self.height {
+            Color::hex(self.buffer[y as usize * self.width + x as usize])
+        } else {
+            Color::BLACK
+        }
+    }
+
+    pub fn draw_line(&mut self, start: Vec2, end: Vec2, color: Color) {
+        let mut x0 = start.x.round() as i32;
+        let mut y0 = start.y.round() as i32;
+        let x1 = end.x.round() as i32;
+        let y1 = end.y.round() as i32;
+
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+
+        loop {
+            self.set_pixel(x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    pub fn draw_rect(&mut self, rect: Rect2, color: Color, filled: bool) {
+        let x0 = rect.position.x.round() as i32;
+        let y0 = rect.position.y.round() as i32;
+        let w = rect.size.x.round() as i32;
+        let h = rect.size.y.round() as i32;
+
+        if filled {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    self.set_pixel(x, y, color);
+                }
+            }
+        } else {
+            for x in x0..(x0 + w) {
+                self.set_pixel(x, y0, color);
+                self.set_pixel(x, y0 + h - 1, color);
+            }
+            for y in y0..(y0 + h) {
+                self.set_pixel(x0, y, color);
+                self.set_pixel(x0 + w - 1, y, color);
+            }
+        }
+    }
+
+    pub fn draw_circle(&mut self, center: Vec2, radius: f32, color: Color, filled: bool) {
+        let cx = center.x.round() as i32;
+        let cy = center.y.round() as i32;
+        let r = radius.round() as i32;
+
+        if filled {
+            for y in -r..=r {
+                for x in -r..=r {
+                    if x * x + y * y <= r * r {
+                        self.set_pixel(cx + x, cy + y, color);
+                    }
+                }
+            }
+        } else {
+            let mut x = r;
+            let mut y = 0;
+            let mut err = 0;
+
+            while x >= y {
+                self.set_pixel(cx + x, cy + y, color);
+                self.set_pixel(cx + y, cy + x, color);
+                self.set_pixel(cx - y, cy + x, color);
+                self.set_pixel(cx - x, cy + y, color);
+                self.set_pixel(cx - x, cy - y, color);
+                self.set_pixel(cx - y, cy - x, color);
+                self.set_pixel(cx + y, cy - x, color);
+                self.set_pixel(cx + x, cy - y, color);
+
+                y += 1;
+                err += 1 + 2 * y;
+                if 2 * (err - x) + 1 > 0 {
+                    x -= 1;
+                    err += 1 - 2 * x;
+                }
+            }
+        }
+    }
+
+    pub fn draw_text(&mut self, text: &str, position: Vec2, color: Color, scale: usize) {
+        let scale = scale.max(1);
+        let mut cur_x = position.x.round() as i32;
+        let start_y = position.y.round() as i32;
+
+        for ch in text.chars() {
+            if ch == '\n' {
+                cur_x = position.x.round() as i32;
+                continue;
+            }
+            let glyph = get_glyph(ch);
+            for (row_idx, row_byte) in glyph.iter().enumerate() {
+                for col_idx in 0..8 {
+                    if (row_byte >> (7 - col_idx)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                self.set_pixel(
+                                    cur_x + (col_idx * scale + sx) as i32,
+                                    start_y + (row_idx * scale + sy) as i32,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            cur_x += (8 * scale) as i32;
+        }
+    }
+}
