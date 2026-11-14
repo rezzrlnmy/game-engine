@@ -1,8 +1,37 @@
 use eframe::egui::{self, Color32, StrokeKind, Vec2 as EguiVec2};
 use nodus_engine::prelude::*;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetFilter {
+    All,
+    Images,
+    Scenes,
+}
+
+impl AssetFilter {
+    pub fn matches(&self, name: &str, is_dir: bool) -> bool {
+        if is_dir {
+            return true;
+        }
+        let lower = name.to_lowercase();
+        match self {
+            AssetFilter::All => true,
+            AssetFilter::Images => lower.ends_with(".png"),
+            AssetFilter::Scenes => lower.ends_with(".nodus"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DraggedAsset {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_image: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayMode {
@@ -58,6 +87,7 @@ pub enum HierarchyAction {
     Duplicate(NodeId),
 }
 
+#[derive(Debug, Clone)]
 pub struct AssetItem {
     pub path: PathBuf,
     pub name: String,
@@ -102,10 +132,21 @@ pub struct EditorApp {
     pub current_scene_path: Option<String>,
     pub status_banner: Option<(String, Instant)>,
 
-    // Asset Browser
+    // Asset Browser (M4)
     pub asset_dir: PathBuf,
+    pub current_asset_dir: PathBuf,
     pub asset_files: Vec<AssetItem>,
     pub selected_asset: Option<PathBuf>,
+    pub asset_filter: AssetFilter,
+    pub asset_search_query: String,
+    pub thumbnail_cache: HashMap<PathBuf, egui::TextureHandle>,
+    pub last_asset_check: Instant,
+    pub last_dir_mtime: Option<SystemTime>,
+
+    // Drag-and-Drop (M4)
+    pub dragged_asset: Option<DraggedAsset>,
+    pub is_drag_over_viewport: bool,
+    pub is_drag_over_inspector_slot: bool,
 
     // Stats & Timing
     pub last_frame_instant: Instant,
@@ -178,8 +219,18 @@ impl EditorApp {
             status_banner: None,
 
             asset_dir: asset_dir.clone(),
+            current_asset_dir: asset_dir.clone(),
             asset_files: Vec::new(),
             selected_asset: None,
+            asset_filter: AssetFilter::All,
+            asset_search_query: String::new(),
+            thumbnail_cache: HashMap::new(),
+            last_asset_check: Instant::now(),
+            last_dir_mtime: None,
+
+            dragged_asset: None,
+            is_drag_over_viewport: false,
+            is_drag_over_inspector_slot: false,
 
             last_frame_instant: Instant::now(),
             fps: 60.0,
@@ -200,7 +251,7 @@ impl EditorApp {
 
     pub fn refresh_assets(&mut self) {
         self.asset_files.clear();
-        if let Ok(entries) = fs::read_dir(&self.asset_dir) {
+        if let Ok(entries) = fs::read_dir(&self.current_asset_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let is_dir = path.is_dir();
@@ -222,6 +273,103 @@ impl EditorApp {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             });
         }
+        self.last_dir_mtime = fs::metadata(&self.current_asset_dir)
+            .and_then(|m| m.modified())
+            .ok();
+        self.last_asset_check = Instant::now();
+        self.thumbnail_cache.retain(|p, _| p.exists());
+    }
+
+    pub fn check_auto_refresh_assets(&mut self) {
+        if self.last_asset_check.elapsed() > Duration::from_millis(500) {
+            self.last_asset_check = Instant::now();
+            let cur_mtime = fs::metadata(&self.current_asset_dir)
+                .and_then(|m| m.modified())
+                .ok();
+            let cur_count = fs::read_dir(&self.current_asset_dir)
+                .map(|e| e.count())
+                .unwrap_or(0);
+            if cur_mtime != self.last_dir_mtime || cur_count != self.asset_files.len() {
+                self.refresh_assets();
+            }
+        }
+    }
+
+    pub fn navigate_to_asset_dir(&mut self, path: PathBuf) {
+        if path.is_dir() && (path.starts_with(&self.asset_dir) || path == self.asset_dir) {
+            self.current_asset_dir = path;
+            self.selected_asset = None;
+            self.refresh_assets();
+        }
+    }
+
+    pub fn navigate_asset_up(&mut self) {
+        if self.current_asset_dir != self.asset_dir {
+            if let Some(parent) = self.current_asset_dir.parent() {
+                if parent.starts_with(&self.asset_dir) || parent == self.asset_dir {
+                    self.current_asset_dir = parent.to_path_buf();
+                    self.selected_asset = None;
+                    self.refresh_assets();
+                }
+            }
+        }
+    }
+
+    pub fn add_sprite2d_with_texture(&mut self, texture_path: &Path, world_pos: Vec2) -> NodeId {
+        self.node_counter += 1;
+        let stem = texture_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Sprite".to_string());
+        let name = format!("{}_{}", stem, self.node_counter);
+        let path_str = normalize_asset_path(texture_path);
+
+        let size = if let Ok(tex) = nodus_engine::render::Texture::load_from_file(texture_path) {
+            Vec2::new(tex.width as f32, tex.height as f32)
+        } else {
+            Vec2::new(32.0, 32.0)
+        };
+
+        let sprite = Sprite2D::with_texture(&name, size, &path_str);
+        let parent = self.selected_node.unwrap_or_else(|| {
+            self.tree
+                .root_id()
+                .unwrap_or_else(|| self.tree.set_root(Node2D::new("World")))
+        });
+        let id = self
+            .tree
+            .add_child(parent, sprite)
+            .expect("Failed to add textured Sprite2D");
+        self.tree.set_position(id, world_pos);
+        self.tree.update_transforms();
+        self.selected_node = Some(id);
+        self.set_status(format!(
+            "Created textured Sprite2D '{}' with '{}' at ({:.0}, {:.0})",
+            name, path_str, world_pos.x, world_pos.y
+        ));
+        id
+    }
+
+    pub fn assign_texture_to_node(&mut self, node_id: NodeId, texture_path: &Path) -> bool {
+        let path_str = normalize_asset_path(texture_path);
+        if let Some(entry) = self.tree.get_entry(node_id) {
+            let mut node_mut = entry.node.borrow_mut();
+            if let Some(reflect) = node_mut.as_reflect_mut() {
+                if reflect
+                    .set_property("texture_path", PropValue::String(path_str.clone()))
+                    .is_ok()
+                {
+                    let node_name = entry.name.clone();
+                    drop(node_mut);
+                    self.set_status(format!(
+                        "Assigned texture '{}' to node '{}'",
+                        path_str, node_name
+                    ));
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn set_resolution(&mut self, mode: ResolutionMode) {
@@ -288,11 +436,14 @@ impl EditorApp {
         let name = format!("Sprite2D_{}", self.node_counter);
         let sprite = Sprite2D::new(&name, Vec2::new(32.0, 32.0), Color::WHITE);
         let parent = self.selected_node.unwrap_or_else(|| {
-            self.tree.root_id().unwrap_or_else(|| {
-                self.tree.set_root(Node2D::new("World"))
-            })
+            self.tree
+                .root_id()
+                .unwrap_or_else(|| self.tree.set_root(Node2D::new("World")))
         });
-        let id = self.tree.add_child(parent, sprite).expect("Failed to add Sprite2D");
+        let id = self
+            .tree
+            .add_child(parent, sprite)
+            .expect("Failed to add Sprite2D");
         self.tree.set_position(id, Vec2::new(100.0, 100.0));
         self.tree.update_transforms();
         self.selected_node = Some(id);
@@ -305,9 +456,9 @@ impl EditorApp {
         let name = format!("{}_{}", class_name, self.node_counter);
         let boxed_node = self.registry.create(class_name, &name)?;
         let parent = self.selected_node.unwrap_or_else(|| {
-            self.tree.root_id().unwrap_or_else(|| {
-                self.tree.set_root(Node2D::new("World"))
-            })
+            self.tree
+                .root_id()
+                .unwrap_or_else(|| self.tree.set_root(Node2D::new("World")))
         });
         let id = self.tree.add_child(parent, boxed_node)?;
         self.tree.set_position(id, Vec2::new(100.0, 100.0));
@@ -542,7 +693,9 @@ fn dist_to_segment_x(p: egui::Pos2, start: egui::Pos2, end_x: f32) -> f32 {
     if p.x >= min_x - 4.0 && p.x <= max_x + 8.0 {
         (p.y - start.y).abs()
     } else {
-        (p - start).length().min((p - egui::pos2(end_x, start.y)).length())
+        (p - start)
+            .length()
+            .min((p - egui::pos2(end_x, start.y)).length())
     }
 }
 
@@ -552,7 +705,9 @@ fn dist_to_segment_y(p: egui::Pos2, start: egui::Pos2, end_y: f32) -> f32 {
     if p.y >= min_y - 4.0 && p.y <= max_y + 8.0 {
         (p.x - start.x).abs()
     } else {
-        (p - start).length().min((p - egui::pos2(start.x, end_y)).length())
+        (p - start)
+            .length()
+            .min((p - egui::pos2(start.x, end_y)).length())
     }
 }
 
@@ -572,7 +727,7 @@ impl eframe::App for EditorApp {
         if let Some(limit) = self.max_frames {
             if self.frame_count >= limit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
+                std::process::exit(0);
             }
         }
 
@@ -801,59 +956,272 @@ impl eframe::App for EditorApp {
                 });
             });
 
+        // Auto-refresh asset check
+        self.check_auto_refresh_assets();
+
         // --- 2. Asset Browser (bawah) ---
+        let mut asset_browser_nav_dir = None;
+        let mut asset_browser_load_scene = None;
+        let mut asset_browser_assign_selected = None;
         egui::TopBottomPanel::bottom("asset_browser")
             .resizable(true)
-            .default_height(140.0)
+            .default_height(170.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("📁 Asset Browser").strong());
-                    ui.label(format!("({})", self.asset_dir.display()));
-                    if ui.button("🔄 Refresh").clicked() {
+
+                    let is_at_root = self.current_asset_dir == self.asset_dir;
+                    if ui
+                        .add_enabled(!is_at_root, egui::Button::new("⬆ Up"))
+                        .on_hover_text("Go to parent directory")
+                        .clicked()
+                    {
+                        self.navigate_asset_up();
+                    }
+
+                    ui.label(format!("Path: {}", self.current_asset_dir.display()));
+
+                    if ui
+                        .button("🔄 Refresh")
+                        .on_hover_text("Refresh folder & reload thumbnails")
+                        .clicked()
+                    {
                         self.refresh_assets();
                     }
 
+                    ui.separator();
+                    ui.label("Filter:");
+                    ui.selectable_value(&mut self.asset_filter, AssetFilter::All, "All");
+                    ui.selectable_value(
+                        &mut self.asset_filter,
+                        AssetFilter::Images,
+                        "🖼 Images (.png)",
+                    );
+                    ui.selectable_value(
+                        &mut self.asset_filter,
+                        AssetFilter::Scenes,
+                        "📦 Scenes (.nodus)",
+                    );
+
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.asset_search_query)
+                            .hint_text("🔍 Search...")
+                            .desired_width(110.0),
+                    );
+
                     if let Some(ref sel) = self.selected_asset {
-                        if sel.extension().and_then(|s| s.to_str()) == Some("nodus") {
+                        let ext = sel.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        if ext == "nodus" {
                             if ui.button("📂 Load Selected Scene").clicked() {
-                                let p = sel.display().to_string();
-                                let _ = self.load_scene_from_path(&p);
+                                asset_browser_load_scene = Some(sel.display().to_string());
+                            }
+                        } else if ext == "png" {
+                            if let Some(sel_node) = self.selected_node {
+                                if ui
+                                    .button("📥 Assign to Selected Node")
+                                    .on_hover_text("Assign this texture to currently selected node")
+                                    .clicked()
+                                {
+                                    asset_browser_assign_selected = Some((sel_node, sel.clone()));
+                                }
                             }
                         }
                     }
                 });
                 ui.separator();
 
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if self.asset_files.is_empty() {
-                            ui.weak("No files found in assets/ directory.");
-                        }
-                        for asset in &self.asset_files {
-                            let is_selected = self.selected_asset.as_ref() == Some(&asset.path);
-                            let icon = if asset.is_dir {
-                                "📁"
-                            } else if asset.name.ends_with(".png") {
-                                "🖼"
-                            } else if asset.name.ends_with(".nodus") {
-                                "📦"
-                            } else {
-                                "📄"
-                            };
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let filtered_files: Vec<AssetItem> = self
+                                .asset_files
+                                .iter()
+                                .filter(|a| self.asset_filter.matches(&a.name, a.is_dir))
+                                .filter(|a| {
+                                    if self.asset_search_query.trim().is_empty() {
+                                        true
+                                    } else {
+                                        a.name.to_lowercase().contains(
+                                            &self.asset_search_query.trim().to_lowercase(),
+                                        )
+                                    }
+                                })
+                                .cloned()
+                                .collect();
 
-                            let display_text = format!(
-                                "{} {}\n({:.1} KB)",
-                                icon,
-                                asset.name,
-                                asset.size_bytes as f64 / 1024.0
-                            );
-                            if ui.selectable_label(is_selected, display_text).clicked() {
-                                self.selected_asset = Some(asset.path.clone());
+                            if filtered_files.is_empty() {
+                                ui.weak("No matching assets in this folder.");
                             }
-                        }
+
+                            for asset in filtered_files {
+                                let is_selected = self.selected_asset.as_ref() == Some(&asset.path);
+                                let is_image = asset.name.to_lowercase().ends_with(".png");
+
+                                let thumb = if is_image {
+                                    get_or_load_thumbnail(
+                                        ctx,
+                                        &mut self.thumbnail_cache,
+                                        &asset.path,
+                                    )
+                                } else {
+                                    None
+                                };
+
+                                let card_size = egui::vec2(76.0, 88.0);
+                                let (rect, response) = ui
+                                    .allocate_exact_size(card_size, egui::Sense::click_and_drag());
+
+                                if response.clicked() {
+                                    self.selected_asset = Some(asset.path.clone());
+                                }
+                                if response.double_clicked() {
+                                    if asset.is_dir {
+                                        asset_browser_nav_dir = Some(asset.path.clone());
+                                    } else if asset.name.ends_with(".nodus") {
+                                        asset_browser_load_scene =
+                                            Some(asset.path.display().to_string());
+                                    }
+                                }
+
+                                if response.drag_started()
+                                    || (response.dragged_by(egui::PointerButton::Primary)
+                                        && self.dragged_asset.is_none())
+                                {
+                                    self.selected_asset = Some(asset.path.clone());
+                                    self.dragged_asset = Some(DraggedAsset {
+                                        path: asset.path.clone(),
+                                        name: asset.name.clone(),
+                                        is_image,
+                                    });
+                                }
+
+                                let is_hovered = response.hovered();
+                                let bg_color = if is_selected {
+                                    Color32::from_rgb(45, 75, 115)
+                                } else if is_hovered {
+                                    Color32::from_rgb(50, 55, 65)
+                                } else {
+                                    Color32::from_rgb(32, 34, 40)
+                                };
+                                let border_stroke = if is_selected {
+                                    egui::Stroke::new(1.5f32, Color32::from_rgb(90, 160, 240))
+                                } else if is_hovered {
+                                    egui::Stroke::new(1.0f32, Color32::from_rgb(120, 130, 150))
+                                } else {
+                                    egui::Stroke::new(1.0f32, Color32::from_rgb(48, 50, 58))
+                                };
+
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 4.0, bg_color);
+                                painter.rect_stroke(rect, 4.0, border_stroke, StrokeKind::Outside);
+
+                                let preview_rect = egui::Rect::from_center_size(
+                                    egui::pos2(rect.center().x, rect.top() + 28.0),
+                                    egui::vec2(44.0, 44.0),
+                                );
+
+                                if let Some(ref t) = thumb {
+                                    painter.image(
+                                        t.id(),
+                                        preview_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let icon_str = if asset.is_dir {
+                                        "📁"
+                                    } else if is_image {
+                                        "🖼"
+                                    } else if asset.name.ends_with(".nodus") {
+                                        "📦"
+                                    } else {
+                                        "📄"
+                                    };
+                                    painter.text(
+                                        preview_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        icon_str,
+                                        egui::FontId::proportional(26.0),
+                                        Color32::WHITE,
+                                    );
+                                }
+
+                                let label_rect = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 2.0, rect.top() + 54.0),
+                                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                                );
+                                let short_name = if asset.name.len() > 11 {
+                                    format!("{}...", &asset.name[..9])
+                                } else {
+                                    asset.name.clone()
+                                };
+                                painter.text(
+                                    egui::pos2(label_rect.center().x, label_rect.top() + 8.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    short_name,
+                                    egui::FontId::proportional(11.0),
+                                    Color32::WHITE,
+                                );
+                                let size_text = if asset.is_dir {
+                                    "folder".to_string()
+                                } else {
+                                    format!("{:.1} KB", asset.size_bytes as f64 / 1024.0)
+                                };
+                                painter.text(
+                                    egui::pos2(label_rect.center().x, label_rect.top() + 22.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    size_text,
+                                    egui::FontId::proportional(9.0),
+                                    Color32::GRAY,
+                                );
+
+                                response.on_hover_ui(|ui| {
+                                    ui.strong(&asset.name);
+                                    ui.label(format!("Path: {}", asset.path.display()));
+                                    if !asset.is_dir {
+                                        ui.label(format!(
+                                            "Size: {} bytes ({:.1} KB)",
+                                            asset.size_bytes,
+                                            asset.size_bytes as f64 / 1024.0
+                                        ));
+                                        if is_image {
+                                            ui.separator();
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "💡 Drag into Viewport to create Sprite2D",
+                                                )
+                                                .color(Color32::from_rgb(100, 220, 120)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "💡 Drag to Inspector texture slot to replace",
+                                                )
+                                                .color(Color32::from_rgb(100, 200, 255)),
+                                            );
+                                        }
+                                    } else {
+                                        ui.label("Double click to enter folder");
+                                    }
+                                });
+                            }
+                        });
                     });
-                });
             });
+
+        if let Some(dir) = asset_browser_nav_dir {
+            self.navigate_to_asset_dir(dir);
+        }
+        if let Some(scene) = asset_browser_load_scene {
+            let _ = self.load_scene_from_path(&scene);
+        }
+        if let Some((node_id, tex_path)) = asset_browser_assign_selected {
+            self.assign_texture_to_node(node_id, &tex_path);
+        }
 
         // --- 3. Hierarchy (kiri) ---
         let mut hierarchy_action = None;
@@ -963,6 +1331,7 @@ impl eframe::App for EditorApp {
         }
 
         // --- 4. Inspector (kanan) ---
+        let mut dropped_texture_to_node = None;
         egui::SidePanel::right("inspector")
             .resizable(true)
             .default_width(280.0)
@@ -972,7 +1341,14 @@ impl eframe::App for EditorApp {
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(sel_id) = self.selected_node {
-                        render_inspector_node(ui, &mut self.tree, sel_id);
+                        render_inspector_node(
+                            ui,
+                            &mut self.tree,
+                            sel_id,
+                            &self.dragged_asset,
+                            &mut self.thumbnail_cache,
+                            &mut dropped_texture_to_node,
+                        );
                     } else {
                         ui.vertical_centered(|ui| {
                             ui.add_space(20.0);
@@ -984,7 +1360,13 @@ impl eframe::App for EditorApp {
                 });
             });
 
+        if let Some((node_id, tex_path)) = dropped_texture_to_node {
+            self.assign_texture_to_node(node_id, &tex_path);
+            self.dragged_asset = None;
+        }
+
         // --- 5. Viewport (tengah) ---
+        let mut dropped_viewport_asset: Option<(PathBuf, Vec2)> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("🖥 Viewport").strong());
@@ -1048,8 +1430,65 @@ impl eframe::App for EditorApp {
                     self.canvas.screen_to_world(Vec2::new(cx, cy))
                 };
 
-                // Render Selection Box & Gizmo Handles
-                if let Some(sel_id) = self.selected_node {
+                let pointer_pos = ctx
+                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+                let is_pointer_over_viewport =
+                    pointer_pos.map(|p| rect.contains(p)).unwrap_or(false);
+                let just_released = ctx.input(|i| i.pointer.any_released());
+
+                // Asset Drag-and-Drop to Viewport
+                if let Some(ref dragged) = self.dragged_asset {
+                    if dragged.is_image && is_pointer_over_viewport {
+                        if let Some(pos) = pointer_pos {
+                            let world_pos = egui_to_world(pos);
+                            let preview_box =
+                                egui::Rect::from_center_size(pos, egui::vec2(44.0, 44.0));
+                            painter.rect_filled(
+                                preview_box,
+                                4.0,
+                                Color32::from_rgba_premultiplied(40, 180, 240, 60),
+                            );
+                            painter.rect_stroke(
+                                preview_box,
+                                4.0,
+                                egui::Stroke::new(2.0f32, Color32::from_rgb(0, 210, 255)),
+                                StrokeKind::Outside,
+                            );
+
+                            if let Some(thumb) = self.thumbnail_cache.get(&dragged.path) {
+                                painter.image(
+                                    thumb.id(),
+                                    preview_box.shrink(4.0),
+                                    egui::Rect::from_min_max(
+                                        egui::Pos2::ZERO,
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::from_rgba_premultiplied(255, 255, 255, 220),
+                                );
+                            }
+
+                            painter.text(
+                                pos + egui::vec2(0.0, -28.0),
+                                egui::Align2::CENTER_CENTER,
+                                format!(
+                                    "+ Add Sprite2D @ ({:.0}, {:.0})",
+                                    world_pos.x, world_pos.y
+                                ),
+                                egui::FontId::monospace(12.0),
+                                Color32::from_rgb(0, 230, 255),
+                            );
+
+                            if just_released {
+                                dropped_viewport_asset =
+                                    Some((dragged.path.clone(), world_pos));
+                            }
+                        }
+                    }
+                }
+
+                if self.dragged_asset.is_none() {
+                    // Render Selection Box & Gizmo Handles
+                    if let Some(sel_id) = self.selected_node {
                     if let Some(entry) = self.tree.get_entry(sel_id) {
                         let global_pos = entry.global_transform.origin;
                         let center_screen = world_to_egui(global_pos);
@@ -1246,6 +1685,7 @@ impl eframe::App for EditorApp {
                         self.gizmo_mode = GizmoDragMode::None;
                     }
                 }
+                }
 
                 // Zoom: Mouse wheel scroll over viewport
                 if response.hovered() {
@@ -1262,6 +1702,11 @@ impl eframe::App for EditorApp {
                 "Controls: Left-Click to Select/Drag Object | Drag Red/Green Arrow for Axis Lock | Middle-Click Drag to Pan | Mouse Wheel to Zoom",
             );
         });
+
+        if let Some((dropped_path, world_pos)) = dropped_viewport_asset {
+            self.add_sprite2d_with_texture(&dropped_path, world_pos);
+            self.dragged_asset = None;
+        }
 
         // --- File Operations GUI Modal Window ---
         if self.file_dialog_mode != FileDialogMode::None {
@@ -1354,6 +1799,45 @@ impl eframe::App for EditorApp {
                 });
         }
 
+        // --- Floating Drag Preview & DND Cleanup ---
+        if let Some(ref dragged) = self.dragged_asset {
+            if let Some(pointer_pos) =
+                ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+            {
+                egui::Area::new(egui::Id::new("floating_drag_asset_preview"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pointer_pos + egui::vec2(16.0, 16.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgba_premultiplied(24, 26, 32, 235))
+                            .stroke(egui::Stroke::new(1.5f32, Color32::from_rgb(0, 210, 255)))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if dragged.is_image {
+                                        if let Some(thumb) = self.thumbnail_cache.get(&dragged.path)
+                                        {
+                                            ui.image((thumb.id(), egui::vec2(24.0, 24.0)));
+                                        } else {
+                                            ui.label("🖼");
+                                        }
+                                    } else {
+                                        ui.label("📄");
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.strong(&dragged.name);
+                                        ui.weak("Drop into Viewport or Inspector");
+                                    });
+                                });
+                            });
+                    });
+            }
+        }
+
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.dragged_asset = None;
+        }
+
         // Keep 60 FPS update loop
         ctx.request_repaint();
     }
@@ -1428,19 +1912,18 @@ fn render_hierarchy_tree(
     let children = entry.children.clone();
 
     for child_id in children {
-        render_hierarchy_tree(
-            ui,
-            tree,
-            registry,
-            child_id,
-            depth + 1,
-            selected,
-            action,
-        );
+        render_hierarchy_tree(ui, tree, registry, child_id, depth + 1, selected, action);
     }
 }
 
-fn render_inspector_node(ui: &mut egui::Ui, tree: &mut SceneTree, node_id: NodeId) {
+fn render_inspector_node(
+    ui: &mut egui::Ui,
+    tree: &mut SceneTree,
+    node_id: NodeId,
+    dragged_asset: &Option<DraggedAsset>,
+    thumbnail_cache: &mut HashMap<PathBuf, egui::TextureHandle>,
+    dropped_texture: &mut Option<(NodeId, PathBuf)>,
+) {
     let entry = match tree.get_entry(node_id) {
         Some(e) => e,
         None => return,
@@ -1554,6 +2037,134 @@ fn render_inspector_node(ui: &mut egui::Ui, tree: &mut SceneTree, node_id: NodeI
             }
 
             for (prop_name, _prop_type, prop_val) in props {
+                if prop_name == "texture_path" {
+                    let current_path = prop_val.as_string().unwrap_or("").to_string();
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🖼 Texture Slot").strong());
+                            if !current_path.is_empty()
+                                && ui
+                                    .button("✖ Clear")
+                                    .on_hover_text("Clear texture from this sprite")
+                                    .clicked()
+                            {
+                                props_to_set.push((
+                                    "texture_path".to_string(),
+                                    PropValue::String("".to_string()),
+                                ));
+                            }
+                        });
+
+                        // Current texture preview & info
+                        if !current_path.is_empty() {
+                            ui.horizontal(|ui| {
+                                let p = Path::new(&current_path);
+                                if let Some(thumb) =
+                                    get_or_load_thumbnail(ui.ctx(), thumbnail_cache, p)
+                                {
+                                    ui.image((thumb.id(), egui::vec2(32.0, 32.0)));
+                                } else {
+                                    ui.label("🖼");
+                                }
+                                ui.vertical(|ui| {
+                                    let fname = p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| current_path.clone());
+                                    ui.label(egui::RichText::new(fname).strong());
+                                    ui.weak(&current_path);
+                                });
+                            });
+                        }
+
+                        // Texture Drop Slot Box
+                        let slot_width = ui.available_width().max(160.0);
+                        let slot_size = egui::vec2(slot_width, 36.0);
+                        let (slot_rect, _) =
+                            ui.allocate_exact_size(slot_size, egui::Sense::hover());
+
+                        let pointer_pos = ui
+                            .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+                        let is_hovered =
+                            pointer_pos.map(|p| slot_rect.contains(p)).unwrap_or(false);
+                        let has_drag = dragged_asset.as_ref().map(|d| d.is_image).unwrap_or(false);
+                        let is_drop_active = is_hovered && has_drag;
+
+                        let (bg, stroke_color) = if is_drop_active {
+                            (
+                                Color32::from_rgb(25, 65, 45),
+                                Color32::from_rgb(50, 230, 130),
+                            )
+                        } else if has_drag {
+                            (
+                                Color32::from_rgb(25, 45, 65),
+                                Color32::from_rgb(0, 180, 240),
+                            )
+                        } else if is_hovered {
+                            (
+                                Color32::from_rgb(42, 45, 52),
+                                Color32::from_rgb(100, 110, 130),
+                            )
+                        } else {
+                            (Color32::from_rgb(28, 30, 36), Color32::from_rgb(55, 58, 68))
+                        };
+
+                        let painter = ui.painter_at(slot_rect);
+                        painter.rect_filled(slot_rect, 4.0, bg);
+                        painter.rect_stroke(
+                            slot_rect,
+                            4.0,
+                            egui::Stroke::new(
+                                if is_drop_active { 2.0f32 } else { 1.0f32 },
+                                stroke_color,
+                            ),
+                            StrokeKind::Outside,
+                        );
+
+                        let msg = if is_drop_active {
+                            "📥 Drop to assign texture"
+                        } else if has_drag {
+                            "Drop PNG here to assign"
+                        } else if current_path.is_empty() {
+                            "Drop PNG here from Asset Browser"
+                        } else {
+                            "Drop new PNG here to replace"
+                        };
+
+                        painter.text(
+                            slot_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(11.0),
+                            if is_drop_active {
+                                Color32::from_rgb(100, 255, 160)
+                            } else {
+                                Color32::from_rgb(180, 190, 205)
+                            },
+                        );
+
+                        // Check if drop occurred on this slot
+                        if is_drop_active && ui.input(|i| i.pointer.any_released()) {
+                            if let Some(ref dragged) = dragged_asset {
+                                *dropped_texture = Some((node_id, dragged.path.clone()));
+                            }
+                        }
+
+                        // Path text input
+                        let mut manual_path = current_path.clone();
+                        ui.horizontal(|ui| {
+                            ui.label("Path:");
+                            if ui.text_edit_singleline(&mut manual_path).changed() {
+                                props_to_set.push((
+                                    "texture_path".to_string(),
+                                    PropValue::String(manual_path),
+                                ));
+                            }
+                        });
+                    });
+                    continue;
+                }
+
                 ui.horizontal(|ui| {
                     ui.label(format!("{}:", prop_name));
                     match prop_val {
@@ -1574,17 +2185,14 @@ fn render_inspector_node(ui: &mut egui::Ui, tree: &mut SceneTree, node_id: NodeI
                         }
                         PropValue::String(mut s) => {
                             if ui.text_edit_singleline(&mut s).changed() {
-                                props_to_set
-                                    .push((prop_name.to_string(), PropValue::String(s)));
+                                props_to_set.push((prop_name.to_string(), PropValue::String(s)));
                             }
                         }
                         PropValue::Vec2(mut v) => {
                             ui.label("X");
-                            let cx =
-                                ui.add(egui::DragValue::new(&mut v.x).speed(1.0)).changed();
+                            let cx = ui.add(egui::DragValue::new(&mut v.x).speed(1.0)).changed();
                             ui.label("Y");
-                            let cy =
-                                ui.add(egui::DragValue::new(&mut v.y).speed(1.0)).changed();
+                            let cy = ui.add(egui::DragValue::new(&mut v.y).speed(1.0)).changed();
                             if cx || cy {
                                 props_to_set.push((prop_name.to_string(), PropValue::Vec2(v)));
                             }
@@ -1633,6 +2241,23 @@ fn render_inspector_node(ui: &mut egui::Ui, tree: &mut SceneTree, node_id: NodeI
                 });
             }
         });
+
+    // Check if dragged image was dropped anywhere on the Inspector panel for this Sprite2D
+    if dropped_texture.is_none()
+        && class_name == "Sprite2D"
+        && ui.input(|i| i.pointer.any_released())
+    {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+        {
+            if ui.min_rect().contains(pos) {
+                if let Some(ref dragged) = dragged_asset {
+                    if dragged.is_image {
+                        *dropped_texture = Some((node_id, dragged.path.clone()));
+                    }
+                }
+            }
+        }
+    }
 
     // Apply changed properties back to the node
     if !props_to_set.is_empty() {
@@ -1690,6 +2315,46 @@ pub fn create_default_scene() -> SceneTree {
     tree.set_position(hud_id, Vec2::new(8.0, 8.0));
 
     tree
+}
+
+pub fn normalize_asset_path(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix("./") {
+        stripped.to_string()
+    } else {
+        s
+    }
+}
+
+pub fn get_or_load_thumbnail(
+    ctx: &egui::Context,
+    thumbnail_cache: &mut HashMap<PathBuf, egui::TextureHandle>,
+    path: &Path,
+) -> Option<egui::TextureHandle> {
+    if let Some(handle) = thumbnail_cache.get(path) {
+        return Some(handle.clone());
+    }
+
+    if let Ok(tex) = nodus_engine::render::Texture::load_from_file(path) {
+        let mut rgba = Vec::with_capacity(tex.width * tex.height * 4);
+        for &p in &tex.pixels {
+            let a = ((p >> 24) & 0xFF) as u8;
+            let r = ((p >> 16) & 0xFF) as u8;
+            let g = ((p >> 8) & 0xFF) as u8;
+            let b = (p & 0xFF) as u8;
+            rgba.push(r);
+            rgba.push(g);
+            rgba.push(b);
+            rgba.push(a);
+        }
+        let color_image = egui::ColorImage::from_rgba_unmultiplied([tex.width, tex.height], &rgba);
+        let name = format!("thumb_{}", path.display());
+        let handle = ctx.load_texture(name, color_image, egui::TextureOptions::NEAREST);
+        thumbnail_cache.insert(path.to_path_buf(), handle.clone());
+        Some(handle)
+    } else {
+        None
+    }
 }
 
 fn ensure_asset_dir(dir: &Path) {
@@ -1852,8 +2517,17 @@ mod tests {
             current_scene_path: None,
             status_banner: None,
             asset_dir: PathBuf::from("assets"),
+            current_asset_dir: PathBuf::from("assets"),
             asset_files: Vec::new(),
             selected_asset: None,
+            asset_filter: AssetFilter::All,
+            asset_search_query: String::new(),
+            thumbnail_cache: HashMap::new(),
+            last_asset_check: Instant::now(),
+            last_dir_mtime: None,
+            dragged_asset: None,
+            is_drag_over_viewport: false,
+            is_drag_over_inspector_slot: false,
             last_frame_instant: Instant::now(),
             fps: 60.0,
             frame_count: 0,
@@ -1949,7 +2623,9 @@ mod tests {
         {
             let entry = app.tree.get_entry(sprite_id).unwrap();
             let mut node_mut = entry.node.borrow_mut();
-            let reflect = node_mut.as_reflect_mut().expect("Sprite2D implements ReflectNode");
+            let reflect = node_mut
+                .as_reflect_mut()
+                .expect("Sprite2D implements ReflectNode");
             reflect
                 .set_property("size", PropValue::Vec2(Vec2::new(48.0, 64.0)))
                 .unwrap();
@@ -2019,8 +2695,12 @@ mod tests {
             let entry = app.tree.get_entry(sprite_id).unwrap();
             let mut node_mut = entry.node.borrow_mut();
             let reflect = node_mut.as_reflect_mut().unwrap();
-            reflect.set_property("size", PropValue::Vec2(target_size)).unwrap();
-            reflect.set_property("color", PropValue::Color(target_color)).unwrap();
+            reflect
+                .set_property("size", PropValue::Vec2(target_size))
+                .unwrap();
+            reflect
+                .set_property("color", PropValue::Color(target_color))
+                .unwrap();
         }
 
         // 4. User saves scene to .nodus
@@ -2055,5 +2735,182 @@ mod tests {
         );
 
         let _ = fs::remove_file(temp_scene_path);
+    }
+
+    #[test]
+    fn test_m4_asset_browser_refresh_and_filter() {
+        let mut app = create_test_app();
+        ensure_asset_dir(&app.asset_dir);
+
+        // Create a temporary PNG file in assets
+        let temp_png = app.asset_dir.join("test_m4_icon.png");
+        {
+            let img = image::RgbaImage::new(8, 8);
+            let _ = img.save(&temp_png);
+        }
+
+        // Create a temporary non-png file in assets
+        let temp_txt = app.asset_dir.join("test_m4_notes.txt");
+        let _ = fs::write(&temp_txt, "test notes");
+
+        // Refresh assets
+        app.refresh_assets();
+
+        let has_png = app.asset_files.iter().any(|a| a.name == "test_m4_icon.png");
+        let has_txt = app
+            .asset_files
+            .iter()
+            .any(|a| a.name == "test_m4_notes.txt");
+        assert!(has_png, "New PNG appears in Asset Browser");
+        assert!(has_txt, "New text file appears in Asset Browser");
+
+        // Test filter: Images only
+        app.asset_filter = AssetFilter::Images;
+        let images: Vec<_> = app
+            .asset_files
+            .iter()
+            .filter(|a| app.asset_filter.matches(&a.name, a.is_dir))
+            .collect();
+        assert!(images.iter().any(|a| a.name == "test_m4_icon.png"));
+        assert!(!images.iter().any(|a| a.name == "test_m4_notes.txt"));
+
+        // Clean up temporary files
+        let _ = fs::remove_file(&temp_png);
+        let _ = fs::remove_file(&temp_txt);
+        app.refresh_assets();
+        assert!(!app.asset_files.iter().any(|a| a.name == "test_m4_icon.png"));
+    }
+
+    #[test]
+    fn test_m4_drag_and_drop_to_viewport_and_save_scene() {
+        let mut app = create_test_app();
+        ensure_asset_dir(&app.asset_dir);
+        let player_png = app.asset_dir.join("player_icon.png");
+        assert!(player_png.exists(), "Sample player_icon.png exists");
+
+        let initial_count = app.tree.node_count();
+        let drop_pos = Vec2::new(175.0, 95.0);
+
+        // 1. Simulate Drag PNG to Viewport
+        let new_id = app.add_sprite2d_with_texture(&player_png, drop_pos);
+        assert_eq!(app.tree.node_count(), initial_count + 1);
+        assert_eq!(app.selected_node, Some(new_id));
+        assert_eq!(app.tree.get_position(new_id), drop_pos);
+
+        // 2. Verify Sprite2D has texture loaded and dimensions matching PNG
+        {
+            let entry = app.tree.get_entry(new_id).unwrap();
+            let node_ref = entry.node.borrow();
+            let sprite = node_ref
+                .as_any()
+                .downcast_ref::<Sprite2D>()
+                .expect("Is Sprite2D");
+            assert!(sprite.texture.is_some(), "Texture must be loaded");
+            assert_eq!(sprite.size, Vec2::new(16.0, 16.0));
+            assert_eq!(
+                sprite.texture_path,
+                Some("assets/player_icon.png".to_string())
+            );
+        }
+
+        // 3. Save scene to JSON .nodus
+        let test_scene_path = "target/m4_test_drag_drop.nodus";
+        app.save_scene_to_path(test_scene_path)
+            .expect("Save scene succeeds");
+        assert!(Path::new(test_scene_path).exists());
+
+        // Verify JSON content
+        let json_str = fs::read_to_string(test_scene_path).expect("Read saved JSON");
+        assert!(
+            json_str.contains("assets/player_icon.png"),
+            "JSON contains texture_path"
+        );
+        assert!(
+            json_str.contains("Sprite2D"),
+            "JSON contains Sprite2D class"
+        );
+
+        // 4. Open saved scene in fresh app -> textured sprite restored
+        let mut loaded_app = create_test_app();
+        loaded_app
+            .load_scene_from_path(test_scene_path)
+            .expect("Load scene succeeds");
+        assert_eq!(loaded_app.tree.node_count(), app.tree.node_count());
+
+        let restored_node = loaded_app
+            .tree
+            .nodes()
+            .values()
+            .find(|e| e.name.starts_with("player_icon_"))
+            .expect("Restored sprite node exists");
+
+        assert_eq!(restored_node.local_transform.origin, drop_pos);
+
+        let node_ref = restored_node.node.borrow();
+        let reflect = node_ref.as_reflect().unwrap();
+        assert_eq!(
+            reflect.get_property("texture_path"),
+            Some(PropValue::String("assets/player_icon.png".to_string()))
+        );
+
+        let _ = fs::remove_file(test_scene_path);
+    }
+
+    #[test]
+    fn test_m4_drag_and_drop_to_inspector_slot_replaces_texture() {
+        let mut app = create_test_app();
+        ensure_asset_dir(&app.asset_dir);
+        let player_png = app.asset_dir.join("player_icon.png");
+
+        // Create a blank Sprite2D
+        let sprite_id = app.add_sprite2d_node();
+        {
+            let entry = app.tree.get_entry(sprite_id).unwrap();
+            let node_ref = entry.node.borrow();
+            let sprite = node_ref.as_any().downcast_ref::<Sprite2D>().unwrap();
+            assert!(sprite.texture_path.is_none() || sprite.texture_path.as_deref() == Some(""));
+            assert!(sprite.texture.is_none());
+        }
+
+        // Drag PNG to Inspector texture slot -> assigns texture
+        let success = app.assign_texture_to_node(sprite_id, &player_png);
+        assert!(success, "Texture assigned to node successfully");
+
+        // Verify node has updated texture_path and texture loaded
+        {
+            let entry = app.tree.get_entry(sprite_id).unwrap();
+            let node_ref = entry.node.borrow();
+            let sprite = node_ref.as_any().downcast_ref::<Sprite2D>().unwrap();
+            assert_eq!(
+                sprite.texture_path,
+                Some("assets/player_icon.png".to_string())
+            );
+            assert!(sprite.texture.is_some(), "Texture loaded into sprite");
+        }
+    }
+
+    #[test]
+    fn test_m4_subfolder_navigation() {
+        let mut app = create_test_app();
+        let sub = app.asset_dir.join("m4_test_sub");
+        let _ = fs::create_dir_all(&sub);
+        let sub_file = sub.join("sub_item.png");
+        {
+            let img = image::RgbaImage::new(4, 4);
+            let _ = img.save(&sub_file);
+        }
+
+        // Navigate into subfolder
+        app.navigate_to_asset_dir(sub.clone());
+        assert_eq!(app.current_asset_dir, sub);
+        assert!(app.asset_files.iter().any(|a| a.name == "sub_item.png"));
+
+        // Navigate up back to assets root
+        app.navigate_asset_up();
+        assert_eq!(app.current_asset_dir, app.asset_dir);
+
+        // Clean up
+        let _ = fs::remove_file(&sub_file);
+        let _ = fs::remove_dir(&sub);
     }
 }
