@@ -1,1 +1,9 @@
 /target
+
+# Hermes instruction files - internal only, never commit
+HERMES-*.txt
+
+# Internal review/brief docs - never commit
+BRIEF-*.md
+REVIEW-*.md
+BUG-*.md
