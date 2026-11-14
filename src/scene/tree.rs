@@ -440,6 +440,17 @@ impl SceneTree {
         }
     }
 
+    pub fn remove_node(&mut self, id: NodeId) {
+        self.remove_node_recursive(id);
+    }
+
+    pub fn set_node_name(&mut self, id: NodeId, new_name: &str) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            entry.name = new_name.to_string();
+            entry.node.borrow_mut().set_name(new_name);
+        }
+    }
+
     pub fn flush_deferred(&mut self) {
         if self.pending_free.is_empty() {
             return;
