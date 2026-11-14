@@ -31,6 +31,16 @@ impl WindowManager {
     pub fn init(&mut self) -> Result<(), String> {
         #[cfg(feature = "window")]
         {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                // Prevent X11/XWayland segfault when XMODIFIERS is @im=ibus without active X11 ibus bridge
+                if let Ok(xmod) = std::env::var("XMODIFIERS") {
+                    if xmod.contains("ibus") {
+                        std::env::set_var("XMODIFIERS", "@im=none");
+                    }
+                }
+            }
+
             let opts = WindowOptions {
                 resize: true,
                 scale: minifb::Scale::X1,

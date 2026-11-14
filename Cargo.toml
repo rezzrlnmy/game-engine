@@ -31,3 +31,6 @@ required-features = ["editor"]
 [lib]
 name = "nodus_engine"
 path = "src/lib.rs"
+
+[patch.crates-io]
+minifb = { path = "crates/minifb" }
