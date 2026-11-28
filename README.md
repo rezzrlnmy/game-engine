@@ -1,86 +1,70 @@
 # Nodus Engine
 
-Game engine 2D di Rust yang terinspirasi arsitektur Godot — SceneTree, Node, sinyal, dan fisika dasar — dengan renderer software (tanpa GPU) dan editor GUI ala Godot. Berjalan di Linux dan Windows.
+Game engine 2D & 3D di Rust yang terinspirasi arsitektur Godot — SceneTree, Node, sinyal, animasi skeletal 3D (bone + FK/IK), fisika 2D/3D + rigid body + character motor, tactical NPC AI, dan software rasterizer CPU (tanpa GPU) lengkap dengan editor GUI ala Godot. Berjalan di Linux dan Windows.
 
-> Status: aktif dikembangkan. Editor GUI sudah bisa dipakai (M3). Dukungan 3D sedang dikerjakan (M6).
+> Status: aktif dikembangkan. Mendukung penuh 3D articulated bone rigs (`Skeleton`, `HumanoidAnimator`), `RigidBody3D`, `CharacterMotor3D` (lari/jongkok/slide/mantle/wall-jump/fall damage/tactical roll), `NpcBrain` AI, serta water physics berbasis flag `--water` agar tetap ringan di CPU tanpa GPU.
 
 ## Fitur
 
-- **SceneTree & Node**: arena `NodeId`, hierarki, `get_node("../Sibling")`, downcast `as_any`.
-- **Lifecycle ala Godot**: `ready()`, `process(delta)`, `physics_process(delta)`, `draw(canvas)`, `input(event)`.
-- **Node bawaan**:
-  - `Node2D`: Transform2D (origin, rotation, scale) + transform global hierarki.
-  - `Sprite2D`: rect berwarna atau tekstur PNG (`texture_path`).
-  - `Camera2D`: smooth follow + zoom.
-  - `CharacterBody2D`: `move_and_slide()`, `is_on_floor`.
-  - `Area2D`: overlap diatur manual lewat `set_overlapping()` (deteksi otomatis direncanakan di M5).
-  - `Timer`: `wait_time`, `one_shot`, `autostart`, sinyal `timeout`.
-  - `Label`: font bitmap 8x8 bawaan, tanpa file font eksternal.
-- **Sinyal**: bus pub-sub (`connect`, `emit`).
-- **InputMap**: action mapping ala Godot (`is_action_pressed`, `get_axis`, `get_vector`).
-- **Scene `.nodus`**: serialisasi JSON + refleksi properti (`ReflectNode` + registry) — scene bisa disimpan dan dibuka dari editor.
-- **Renderer software**: Canvas CPU (rect, circle, line, text, texture blit dengan alpha blend). Tanpa GPU.
-- **Backend**: window native via minifb (X11/Wayland), terminal ANSI 24-bit, headless (CI).
+- **SceneTree & Node**: arena `NodeId`, hierarki transform 2D & 3D, `get_node("../Sibling")`, downcast `as_any`.
+- **Bone Rigging & Animasi Prosedural (`src/animation/`)**:
+  - `Skeleton::humanoid()` 15-bone (Hips, Spine, Chest, Neck, Head, Shoulder/UpperArm/Forearm L&R, Thigh/Shin L&R) dengan Forward Kinematics (`compute_world_matrices`), analytical Law-of-Cosines 2-bone IK (`solve_two_bone_ik`), dan head look-at (`apply_look_at`).
+  - `HumanoidAnimator` dengan cross-fade pose blending, spring landing squash & stretch, serta upper-body aiming/attack layering (`UpperBodyAction`), plus `draw_skeleton_debug` (`--bones` / `F4`).
+- **Fisika 3D & Karakter Maksimal (`src/physics/`)**:
+  - `RigidBody3D` + `step_rigid_bodies_3d`: kotak dinamis dengan massa, restitusi, friksi Coulomb, rotasi/torsi impak, tabrakan antar-benda (bisa ditumpuk & didorong), ledakan radial, dan auto-sleep.
+  - `CharacterMotor3D`: step-up tangga halus, crouch dengan cek ketinggian atap (headroom check), slide saat sprint, wall-slide & wall-jump, double-jump, auto ledge-mantle, coyote time + jump buffer, serta perhitungan **fall damage bertingkat + Tactical Roll** (`Ctrl` sebelum mendarat untuk meredam damage jatuh).
+  - **Simulasi Air 3D (`WaterVolume3D`, opt-in `--water` / `F3`)**: gaya apung Archimedes, redaman hidrodinamik, gelombang multi-oktaf, riak dinamis, berenang & menyelam. Dimatikan secara default agar performa CPU tanpa GPU tetap ringan.
+- **Tactical NPC AI (`src/ai/`)**:
+  - `NpcBrain` dengan sensor penglihatan (FOV cone + Line-of-Sight raycast + efek stealth saat jongkok), sensor pendengaran (`SoundEvent`), alert propagation antar-sekutu (`broadcast_alert`), whisker obstacle avoidance, deteksi jurang, dan Boids separation.
+  - Role AI: `FriendlyScout` (sekutu aktif), `Striker` (melee flanker), `Sentinel` (ranged strafer), `Warden` (heavy ground-slam), dan `Boss` 2-fase.
+- **Software Rasterizer 3D (CPU)**: depth buffer (`z` `[0..1]`), scratch buffer ter-reuse, 6-plane clip-space outcode culling, fast untextured solid path, convex scanline early-out, bilinear texturing, Fresnel & translucent pass, fog, serta grounded blob shadows.
+- **Preset Resolusi**: `360p`, `450p` (`800x450`, default ringan untuk CPU), `540p`, `720p`, `900p`, hingga `1080p` (`1920x1080`).
+- **Editor GUI (`nodus-editor`)**: Hierarchy dengan search filter, Inspector properti terefleksi, Gizmo 3D, viewport toggle `LINEAR`/`NEAREST`, Play/Pause/Stop snapshot, dan save/load `.nodus`.
 
-## Editor (`nodus-editor`)
+## Game 3D: Chrono Citadel 3D (`nodus-3d`)
 
-Editor GUI (egui) dengan Hierarchy, Inspector, Asset Browser, Viewport, dan Play/Pause/Stop:
+Demo action-adventure 3D dengan default **800x450** dan **Water OFF** (optimasi CPU tanpa VGA):
+- Semua karakter memakai **15-bone rig** (Player, Kael Friendly Scout, Strikers, Sentinels, Gatekeeper Warden, dan Chrono Guardian Boss), termasuk ragdoll collapse saat kalah & NPC fall damage.
+- Area Courtyard, West Rampart & Sky Bridge, **SE Parkour & Fall-Test Spire** (tangga step-up, crouch tunnel, wall-jump chute, deck jatuh tinggi), East Lava Chasm, serta Sunken Basin (air dapat diaktifkan kapan saja via `--water` atau tombol `F3`).
+- Peti kayu berbasis `RigidBody3D` yang bisa didorong, ditembak berputar, atau terlempar oleh Chrono Pulse (`RMB`/`C`).
 
-- tambah / duplikat / hapus node dari Hierarchy, edit properti real-time di Inspector
-- gizmo translate di viewport (drag objek, panah X/Y untuk kunci sumbu)
-- Save / Open scene `.nodus`
+### Kontrol & Flag CLI
+- **Gerakan**: `WASD` (gerak), `Shift` (sprint), `Ctrl` (jongkok / slide / **tactical roll sebelum mendarat** / menyelam), `Space` (lompat / 2x lompat / wall-jump / renang naik), `Q` (dash)
+- **Aksi & Kamera**: `LMB`/`F`/`J` (Plasma Bolt), `RMB`/`C`/`K` (Chrono Pulse AoE), `E` (Bicara ke Kael / Quick Melee), `Mouse`/`Panah` (Putar kamera), `V` (1st/3rd person)
+- **Sistem**: `Tab`/`Esc` (Menu Pengaturan), `F2` (Ganti Resolusi `1..6`), `F3` (Toggle Air ON/OFF), `F4` (Toggle Bone Debug ON/OFF)
 
 ```bash
-cargo run --release --bin nodus-editor
+cargo run --release --bin nodus-3d
+cargo run --release --bin nodus-3d -- --bones                # Tampilkan skeleton bone 3D secara live
+cargo run --release --bin nodus-3d -- --water --res=1280x720 # Aktifkan simulasi air di 720p
+cargo run --release --bin nodus-3d -- --headless --frames=180
 ```
 
 ## Mulai cepat
 
-Prasyarat: Rust stable (cargo).
+Prasyarat: Rust stable (`cargo`).
 
 ```bash
-git clone https://github.com/rezzylrn/game-engine
+git clone https://github.com/rezzrlnmy/game-engine
 cd game-engine
 
-cargo test                                  # 17 tes
-cargo run --release                         # demo platformer (window)
-cargo run --release -- --term               # demo di terminal ANSI
-cargo run --release -- --headless --frames=300
-cargo run --release --bin nodus-editor      # editor GUI
+cargo test --tests                     # Unit & integration tests (2D, 3D, Bone IK, RigidBody, Motor, AI, Editor)
+cargo run --release --bin nodus-3d     # Game 3D Chrono Citadel
+cargo run --release --bin nodus-editor # Editor GUI 2D/3D
+cargo run --release                    # Demo 2D
 ```
-
-## Windows
-
-Build Windows tersedia di [Releases](https://github.com/rezzylrn/game-engine/releases) (`nodus-editor.exe`, `nodus.exe`, sudah termasuk folder `assets/`). Cross-compile dari Linux (mingw). Demo teruji jalan di Wine; editor masih perlu QA di Windows beneran.
 
 ## Struktur proyek
 
 ```text
 src/
+  animation/      # Skeleton 15-bone, FK/IK solver, HumanoidAnimator, debug draw
+  ai/             # NpcBrain, perception (FOV/LOS/sound), obstacle/cliff avoidance, tactical combat
+  physics/        # RigidBody3D, CharacterMotor3D, WaterVolume3D, 2D/3D collision & raycast
+  render/         # Canvas & CPU 3D software rasterizer, Mesh3D + OBJ loader, Texture
+  nodes/          # Node 2D & 3D (MeshInstance3D, Camera3D, Light3D, Water3D, CharacterBody3D, Collider3D)
   scene/          # SceneTree, Node trait, refleksi, registry, serializer .nodus
-  nodes/          # Node2D, Sprite2D, Camera2D, CharacterBody2D, Area2D, Timer, Label
-  render/         # Canvas software, tekstur PNG, window, terminal
-  physics/        # Rect2, Shape2D, collision
-  input/          # InputMap
-  core/           # App loop, SignalBus, Time
-  math/           # Vec2, Rect2, Transform2D
-  bin/editor.rs   # editor GUI (egui)
-crates/minifb/    # minifb 0.29 di-vendor + patch (keymap Wayland, XIM ibus)
-examples/flappy_rust.rs
-assets/           # player_icon.png
+  bin/game_3d.rs  # Chrono Citadel 3D (nodus-3d)
+  bin/editor.rs   # Editor GUI 2D/3D (nodus-editor)
 tests/engine_tests.rs
 ```
-
-## Roadmap
-
-- [x] M1 — Refleksi + serialisasi JSON + tekstur PNG
-- [x] M2 — Editor shell (dock, viewport, Play/Stop)
-- [x] M3 — Hierarchy interaktif + Inspector + gizmo + Save/Open
-- [ ] M4 — Asset Browser drag-and-drop (berjalan)
-- [ ] M5 — No-code Event-Action (WHEN → IF → DO) + deteksi tabrakan otomatis + runner `nodus run`
-- [ ] M6 — Dukungan 3D (software rasterizer: depth buffer, proyeksi perspektif)
-
-## Catatan
-
-- Area2D saat ini pasif: overlap harus di-set manual oleh kode game; deteksi otomatis hadir di M5.
-- Editor memaksa X11 saat Wayland dan X11 sama-sama tersedia (menghindari bug keymap Wayland).

@@ -2,6 +2,8 @@ use crate::input::InputEvent;
 #[cfg(feature = "window")]
 use crate::input::{Key, MouseButton};
 use crate::render::canvas::Canvas;
+#[cfg(feature = "window")]
+use std::collections::HashSet;
 
 #[cfg(feature = "window")]
 use minifb::{Window, WindowOptions};
@@ -9,6 +11,10 @@ use minifb::{Window, WindowOptions};
 pub struct WindowManager {
     #[cfg(feature = "window")]
     window: Option<Window>,
+    #[cfg(feature = "window")]
+    prev_keys: HashSet<Key>,
+    #[cfg(feature = "window")]
+    prev_mouse: HashSet<MouseButton>,
     #[allow(dead_code)]
     title: String,
     #[allow(dead_code)]
@@ -22,6 +28,10 @@ impl WindowManager {
         Self {
             #[cfg(feature = "window")]
             window: None,
+            #[cfg(feature = "window")]
+            prev_keys: HashSet::new(),
+            #[cfg(feature = "window")]
+            prev_mouse: HashSet::new(),
             title: title.to_string(),
             width,
             height,
@@ -48,7 +58,8 @@ impl WindowManager {
             };
             let mut win = Window::new(&self.title, self.width, self.height, opts)
                 .map_err(|e| format!("Failed to create Linux native window: {}", e))?;
-            win.set_target_fps(60);
+            // App::run owns frame pacing; disabling minifb's internal sleep avoids double-sleep stutter.
+            win.set_target_fps(0);
             self.window = Some(win);
             Ok(())
         }
@@ -93,35 +104,59 @@ impl WindowManager {
         #[cfg(feature = "window")]
         {
             if let Some(win) = self.window.as_ref() {
-                // Poll keys
+                // Poll keys (including release transitions)
+                let mut curr_keys = HashSet::new();
                 for key in win.get_keys() {
                     if let Some(k) = map_minifb_key(key) {
+                        curr_keys.insert(k);
+                        let is_repeat = self.prev_keys.contains(&k);
                         events.push(InputEvent::Key {
                             key: k,
                             pressed: true,
+                            repeat: is_repeat,
+                        });
+                    }
+                }
+                for &old_key in &self.prev_keys {
+                    if !curr_keys.contains(&old_key) {
+                        events.push(InputEvent::Key {
+                            key: old_key,
+                            pressed: false,
                             repeat: false,
                         });
                     }
                 }
+                self.prev_keys = curr_keys;
 
                 // Poll mouse position
                 if let Some((mx, my)) = win.get_mouse_pos(minifb::MouseMode::Pass) {
                     events.push(InputEvent::MouseMove { x: mx, y: my });
                 }
 
-                // Poll mouse buttons
-                if win.get_mouse_down(minifb::MouseButton::Left) {
-                    events.push(InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed: true,
-                    });
+                // Poll mouse buttons (including release transitions)
+                let mut curr_mouse = HashSet::new();
+                for (mf_btn, btn) in [
+                    (minifb::MouseButton::Left, MouseButton::Left),
+                    (minifb::MouseButton::Right, MouseButton::Right),
+                    (minifb::MouseButton::Middle, MouseButton::Middle),
+                ] {
+                    if win.get_mouse_down(mf_btn) {
+                        curr_mouse.insert(btn);
+                        events.push(InputEvent::MouseButton {
+                            button: btn,
+                            pressed: true,
+                        });
+                    }
                 }
-                if win.get_mouse_down(minifb::MouseButton::Right) {
-                    events.push(InputEvent::MouseButton {
-                        button: MouseButton::Right,
-                        pressed: true,
-                    });
+                for &old_btn in &self.prev_mouse {
+                    if !curr_mouse.contains(&old_btn) {
+                        events.push(InputEvent::MouseButton {
+                            button: old_btn,
+                            pressed: false,
+                        });
+                    }
                 }
+                self.prev_mouse = curr_mouse;
             }
         }
         events
@@ -180,6 +215,10 @@ fn map_minifb_key(key: minifb::Key) -> Option<Key> {
         minifb::Key::RightCtrl => Some(Key::RightControl),
         minifb::Key::Tab => Some(Key::Tab),
         minifb::Key::Backspace => Some(Key::Backspace),
+        minifb::Key::F1 => Some(Key::F1),
+        minifb::Key::F2 => Some(Key::F2),
+        minifb::Key::F3 => Some(Key::F3),
+        minifb::Key::F4 => Some(Key::F4),
         _ => None,
     }
 }

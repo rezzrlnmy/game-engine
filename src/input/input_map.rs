@@ -9,7 +9,11 @@ pub struct InputMap {
     just_pressed_keys: HashSet<Key>,
     just_released_keys: HashSet<Key>,
     pressed_mouse: HashSet<MouseButton>,
+    just_pressed_mouse: HashSet<MouseButton>,
+    just_released_mouse: HashSet<MouseButton>,
     mouse_position: Vec2,
+    prev_mouse_position: Option<Vec2>,
+    mouse_delta: Vec2,
 }
 
 impl Default for InputMap {
@@ -20,7 +24,11 @@ impl Default for InputMap {
             just_pressed_keys: HashSet::new(),
             just_released_keys: HashSet::new(),
             pressed_mouse: HashSet::new(),
+            just_pressed_mouse: HashSet::new(),
+            just_released_mouse: HashSet::new(),
             mouse_position: Vec2::ZERO,
+            prev_mouse_position: None,
+            mouse_delta: Vec2::ZERO,
         };
 
         // Default Godot-like UI actions
@@ -84,13 +92,24 @@ impl InputMap {
             }
             InputEvent::MouseButton { button, pressed } => {
                 if pressed {
+                    if !self.pressed_mouse.contains(&button) {
+                        self.just_pressed_mouse.insert(button);
+                    }
                     self.pressed_mouse.insert(button);
                 } else {
+                    if self.pressed_mouse.contains(&button) {
+                        self.just_released_mouse.insert(button);
+                    }
                     self.pressed_mouse.remove(&button);
                 }
             }
             InputEvent::MouseMove { x, y } => {
-                self.mouse_position = Vec2::new(x, y);
+                let new_pos = Vec2::new(x, y);
+                if let Some(prev) = self.prev_mouse_position {
+                    self.mouse_delta += new_pos - prev;
+                }
+                self.prev_mouse_position = Some(new_pos);
+                self.mouse_position = new_pos;
             }
         }
     }
@@ -99,10 +118,21 @@ impl InputMap {
     pub fn end_frame(&mut self) {
         self.just_pressed_keys.clear();
         self.just_released_keys.clear();
+        self.just_pressed_mouse.clear();
+        self.just_released_mouse.clear();
+        self.mouse_delta = Vec2::ZERO;
     }
 
     pub fn is_key_pressed(&self, key: Key) -> bool {
         self.pressed_keys.contains(&key)
+    }
+
+    pub fn is_key_just_pressed(&self, key: Key) -> bool {
+        self.just_pressed_keys.contains(&key)
+    }
+
+    pub fn is_key_just_released(&self, key: Key) -> bool {
+        self.just_released_keys.contains(&key)
     }
 
     pub fn is_action_pressed(&self, action: &str) -> bool {
@@ -163,7 +193,19 @@ impl InputMap {
         self.mouse_position
     }
 
+    pub fn get_mouse_delta(&self) -> Vec2 {
+        self.mouse_delta
+    }
+
     pub fn is_mouse_button_pressed(&self, button: MouseButton) -> bool {
         self.pressed_mouse.contains(&button)
+    }
+
+    pub fn is_mouse_button_just_pressed(&self, button: MouseButton) -> bool {
+        self.just_pressed_mouse.contains(&button)
+    }
+
+    pub fn is_mouse_button_just_released(&self, button: MouseButton) -> bool {
+        self.just_released_mouse.contains(&button)
     }
 }

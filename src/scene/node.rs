@@ -1,6 +1,6 @@
 use crate::core::{SignalArg, SignalBus, Time};
 use crate::input::{InputEvent, InputMap};
-use crate::math::Vec2;
+use crate::math::{Mat4, Vec2, Vec3};
 use crate::render::Canvas;
 use crate::scene::reflect::ReflectNode;
 use crate::scene::tree::SceneTree;
@@ -87,6 +87,76 @@ impl<'a> NodeContext<'a> {
     #[inline]
     pub fn my_global_position(&self) -> Vec2 {
         self.tree.get_global_position(self.current_id)
+    }
+
+    #[inline]
+    pub fn get_position_3d(&self, id: NodeId) -> Vec3 {
+        self.tree.get_position_3d(id)
+    }
+
+    #[inline]
+    pub fn set_position_3d(&mut self, id: NodeId, pos: Vec3) {
+        self.tree.set_position_3d(id, pos);
+    }
+
+    #[inline]
+    pub fn get_rotation_3d(&self, id: NodeId) -> Vec3 {
+        self.tree.get_rotation_3d(id)
+    }
+
+    #[inline]
+    pub fn set_rotation_3d(&mut self, id: NodeId, rot_rad: Vec3) {
+        self.tree.set_rotation_3d(id, rot_rad);
+    }
+
+    #[inline]
+    pub fn get_scale_3d(&self, id: NodeId) -> Vec3 {
+        self.tree.get_scale_3d(id)
+    }
+
+    #[inline]
+    pub fn set_scale_3d(&mut self, id: NodeId, scale: Vec3) {
+        self.tree.set_scale_3d(id, scale);
+    }
+
+    #[inline]
+    pub fn get_global_position_3d(&self, id: NodeId) -> Vec3 {
+        self.tree.get_global_position_3d(id)
+    }
+
+    #[inline]
+    pub fn get_global_matrix_3d(&self, id: NodeId) -> Mat4 {
+        self.tree.get_global_matrix_3d(id)
+    }
+
+    #[inline]
+    pub fn my_position_3d(&self) -> Vec3 {
+        self.tree.get_position_3d(self.current_id)
+    }
+
+    #[inline]
+    pub fn set_my_position_3d(&mut self, pos: Vec3) {
+        self.tree.set_position_3d(self.current_id, pos);
+    }
+
+    #[inline]
+    pub fn my_rotation_3d(&self) -> Vec3 {
+        self.tree.get_rotation_3d(self.current_id)
+    }
+
+    #[inline]
+    pub fn set_my_rotation_3d(&mut self, rot_rad: Vec3) {
+        self.tree.set_rotation_3d(self.current_id, rot_rad);
+    }
+
+    #[inline]
+    pub fn my_global_position_3d(&self) -> Vec3 {
+        self.tree.get_global_position_3d(self.current_id)
+    }
+
+    #[inline]
+    pub fn my_global_matrix_3d(&self) -> Mat4 {
+        self.tree.get_global_matrix_3d(self.current_id)
     }
 
     #[inline]

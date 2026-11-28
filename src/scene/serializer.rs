@@ -1,4 +1,4 @@
-use crate::math::{Transform2D, Vec2};
+use crate::math::{Mat4, Transform2D, Transform3D, Vec2, Vec3};
 use crate::scene::node::NodeId;
 use crate::scene::reflect::PropValue;
 use crate::scene::registry::NodeRegistry;
@@ -18,6 +18,12 @@ pub struct SerializedNode {
     pub position: Vec2,
     pub rotation: f32,
     pub scale: Vec2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_3d: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_3d: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_3d: Option<Vec3>,
     pub z_index: i32,
     pub is_visible: bool,
     pub is_active: bool,
@@ -69,6 +75,7 @@ impl SceneSerializer {
                 ("Unknown".to_string(), BTreeMap::new())
             };
 
+            let has_3d_tf = entry.local_transform_3d != Transform3D::IDENTITY;
             serialized_nodes.push(SerializedNode {
                 id: entry.id.0,
                 name: entry.name.clone(),
@@ -78,6 +85,21 @@ impl SceneSerializer {
                 position: entry.local_transform.origin,
                 rotation: entry.local_transform.rotation,
                 scale: entry.local_transform.scale,
+                position_3d: if has_3d_tf {
+                    Some(entry.local_transform_3d.position)
+                } else {
+                    None
+                },
+                rotation_3d: if has_3d_tf {
+                    Some(entry.local_transform_3d.rotation)
+                } else {
+                    None
+                },
+                scale_3d: if has_3d_tf {
+                    Some(entry.local_transform_3d.scale)
+                } else {
+                    None
+                },
                 z_index: entry.z_index,
                 is_visible: entry.is_visible,
                 is_active: entry.is_active,
@@ -170,6 +192,12 @@ impl SceneSerializer {
                     node_data.scale,
                 ),
                 global_transform: Transform2D::IDENTITY,
+                local_transform_3d: Transform3D::from_prs(
+                    node_data.position_3d.unwrap_or(Vec3::ZERO),
+                    node_data.rotation_3d.unwrap_or(Vec3::ZERO),
+                    node_data.scale_3d.unwrap_or(Vec3::ONE),
+                ),
+                global_matrix_3d: Mat4::IDENTITY,
                 z_index: node_data.z_index,
                 is_visible: node_data.is_visible,
                 is_active: node_data.is_active,

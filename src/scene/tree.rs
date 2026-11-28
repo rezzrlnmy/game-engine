@@ -2,7 +2,8 @@ use super::node::{Node, NodeContext, NodeId};
 use super::path::NodePath;
 use crate::core::{SignalBus, Time};
 use crate::input::{InputEvent, InputMap};
-use crate::math::{Transform2D, Vec2};
+use crate::math::{Mat4, Transform2D, Transform3D, Vec2, Vec3};
+use crate::nodes::{Camera3D, DirectionalLight3D, PointLight3D, Water3D};
 use crate::render::Canvas;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ pub struct NodeEntry {
     pub children: Vec<NodeId>,
     pub local_transform: Transform2D,
     pub global_transform: Transform2D,
+    pub local_transform_3d: Transform3D,
+    pub global_matrix_3d: Mat4,
     pub z_index: i32,
     pub is_visible: bool,
     pub is_active: bool,
@@ -94,6 +97,8 @@ impl SceneTree {
             children: Vec::new(),
             local_transform: Transform2D::IDENTITY,
             global_transform: Transform2D::IDENTITY,
+            local_transform_3d: Transform3D::IDENTITY,
+            global_matrix_3d: Mat4::IDENTITY,
             z_index: 0,
             is_visible: true,
             is_active: true,
@@ -126,6 +131,8 @@ impl SceneTree {
             children: Vec::new(),
             local_transform: Transform2D::IDENTITY,
             global_transform: Transform2D::IDENTITY,
+            local_transform_3d: Transform3D::IDENTITY,
+            global_matrix_3d: Mat4::IDENTITY,
             z_index: 0,
             is_visible: true,
             is_active: true,
@@ -193,6 +200,72 @@ impl SceneTree {
             .get(&id)
             .map(|n| n.global_transform)
             .unwrap_or(Transform2D::IDENTITY)
+    }
+
+    pub fn get_position_3d(&self, id: NodeId) -> Vec3 {
+        self.nodes
+            .get(&id)
+            .map(|n| n.local_transform_3d.position)
+            .unwrap_or(Vec3::ZERO)
+    }
+
+    pub fn set_position_3d(&mut self, id: NodeId, pos: Vec3) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            entry.local_transform_3d.position = pos;
+        }
+    }
+
+    pub fn get_rotation_3d(&self, id: NodeId) -> Vec3 {
+        self.nodes
+            .get(&id)
+            .map(|n| n.local_transform_3d.rotation)
+            .unwrap_or(Vec3::ZERO)
+    }
+
+    pub fn set_rotation_3d(&mut self, id: NodeId, rot_rad: Vec3) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            entry.local_transform_3d.rotation = rot_rad;
+        }
+    }
+
+    pub fn get_scale_3d(&self, id: NodeId) -> Vec3 {
+        self.nodes
+            .get(&id)
+            .map(|n| n.local_transform_3d.scale)
+            .unwrap_or(Vec3::ONE)
+    }
+
+    pub fn set_scale_3d(&mut self, id: NodeId, scale: Vec3) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            entry.local_transform_3d.scale = scale;
+        }
+    }
+
+    pub fn get_transform_3d(&self, id: NodeId) -> Transform3D {
+        self.nodes
+            .get(&id)
+            .map(|n| n.local_transform_3d)
+            .unwrap_or(Transform3D::IDENTITY)
+    }
+
+    pub fn set_transform_3d(&mut self, id: NodeId, tf: Transform3D) {
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            entry.local_transform_3d = tf;
+        }
+    }
+
+    pub fn get_global_matrix_3d(&self, id: NodeId) -> Mat4 {
+        self.nodes
+            .get(&id)
+            .map(|n| n.global_matrix_3d)
+            .unwrap_or(Mat4::IDENTITY)
+    }
+
+    pub fn get_global_position_3d(&self, id: NodeId) -> Vec3 {
+        self.nodes
+            .get(&id)
+            .map(|n| n.global_matrix_3d.translation())
+            .unwrap_or(Vec3::ZERO)
     }
 
     pub fn set_z_index(&mut self, id: NodeId, z: i32) {
@@ -264,20 +337,30 @@ impl SceneTree {
 
     pub fn update_transforms(&mut self) {
         if let Some(root_id) = self.root {
-            self.propagate_transform(root_id, Transform2D::IDENTITY);
+            self.propagate_transform(root_id, Transform2D::IDENTITY, Mat4::IDENTITY);
         }
     }
 
-    fn propagate_transform(&mut self, current: NodeId, parent_global: Transform2D) {
-        let (global, children) = if let Some(entry) = self.nodes.get_mut(&current) {
+    fn propagate_transform(
+        &mut self,
+        current: NodeId,
+        parent_global: Transform2D,
+        parent_global_3d: Mat4,
+    ) {
+        let (global, global_3d, children) = if let Some(entry) = self.nodes.get_mut(&current) {
             entry.global_transform = parent_global.combine(&entry.local_transform);
-            (entry.global_transform, entry.children.clone())
+            entry.global_matrix_3d = parent_global_3d * entry.local_transform_3d.to_matrix();
+            (
+                entry.global_transform,
+                entry.global_matrix_3d,
+                entry.children.clone(),
+            )
         } else {
             return;
         };
 
         for child in children {
-            self.propagate_transform(child, global);
+            self.propagate_transform(child, global, global_3d);
         }
     }
 
@@ -389,21 +472,63 @@ impl SceneTree {
     ) {
         self.update_transforms();
 
-        let mut draw_order: Vec<(NodeId, i32)> = self
-            .get_tree_order()
+        let tree_order = self.get_tree_order();
+        let aspect = canvas.width as f32 / canvas.height.max(1) as f32;
+        let mut active_cam_3d = None;
+        let mut scene_dir_lights = Vec::new();
+        let mut scene_point_lights = Vec::new();
+        let mut has_scene_dir_lights = false;
+        let mut has_scene_point_lights = false;
+
+        for &id in &tree_order {
+            if let Some(entry) = self.nodes.get(&id) {
+                if !entry.is_visible || !entry.is_active {
+                    continue;
+                }
+                let node_ref = entry.node.borrow();
+                if active_cam_3d.is_none() {
+                    if let Some(cam3d) = node_ref.as_any().downcast_ref::<Camera3D>() {
+                        if cam3d.active {
+                            active_cam_3d =
+                                Some(cam3d.build_camera_state(&entry.global_matrix_3d, aspect));
+                        }
+                    }
+                }
+                if let Some(dl) = node_ref.as_any().downcast_ref::<DirectionalLight3D>() {
+                    has_scene_dir_lights = true;
+                    scene_dir_lights.push(dl.to_render_light(&entry.global_matrix_3d));
+                }
+                if let Some(pl) = node_ref.as_any().downcast_ref::<PointLight3D>() {
+                    has_scene_point_lights = true;
+                    scene_point_lights.push(pl.to_render_light(&entry.global_matrix_3d));
+                }
+            }
+        }
+
+        if let Some(cam_state) = active_cam_3d {
+            canvas.set_camera_3d(cam_state);
+        }
+        if has_scene_dir_lights {
+            canvas.render_3d.directional_lights = scene_dir_lights;
+        }
+        if has_scene_point_lights {
+            canvas.render_3d.point_lights = scene_point_lights;
+        }
+
+        let mut draw_order: Vec<(NodeId, bool, i32)> = tree_order
             .into_iter()
             .filter_map(|id| {
-                self.nodes
-                    .get(&id)
-                    .filter(|n| n.is_visible)
-                    .map(|n| (id, n.z_index))
+                self.nodes.get(&id).filter(|n| n.is_visible).map(|n| {
+                    let is_water = n.node.borrow().as_any().is::<Water3D>();
+                    (id, is_water, n.z_index)
+                })
             })
             .collect();
 
-        // Stable sort by z_index
-        draw_order.sort_by_key(|&(_, z)| z);
+        // Draw opaque nodes first, then translucent Water3D surfaces; stable sort by z_index within each pass
+        draw_order.sort_by_key(|&(_, is_water, z)| (is_water, z));
 
-        for (id, _) in draw_order {
+        for (id, _, _) in draw_order {
             let node_rc = self.nodes.get(&id).unwrap().node.clone();
             let mut ctx = NodeContext {
                 current_id: id,

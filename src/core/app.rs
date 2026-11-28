@@ -22,6 +22,7 @@ pub struct App {
     window: WindowManager,
     terminal: TerminalRenderer,
     pub clear_color: Color,
+    pub skip_auto_clear: bool,
     pub max_frames: Option<u64>,
 }
 
@@ -40,6 +41,7 @@ impl App {
             window: WindowManager::new(title, width, height),
             terminal: TerminalRenderer::new(terminal_w, terminal_h),
             clear_color: Color::DARK_GRAY,
+            skip_auto_clear: false,
             max_frames: None,
         }
     }
@@ -81,12 +83,17 @@ impl App {
                 }
             }
 
-            // 2. Fixed Timestep Physics Process
-            physics_accumulator += delta;
-            while physics_accumulator >= physics_step {
+            // 2. Fixed Timestep Physics Process (clamped to prevent spiral of death on CPU)
+            physics_accumulator += delta.min(0.05);
+            let mut physics_steps = 0u32;
+            while physics_accumulator >= physics_step && physics_steps < 3 {
                 self.tree
                     .physics_process(&self.input, &self.time, &mut self.signals, physics_step);
                 physics_accumulator -= physics_step;
+                physics_steps += 1;
+            }
+            if physics_steps >= 3 {
+                physics_accumulator = physics_accumulator.min(physics_step);
             }
 
             // 3. Variable Frame Process
@@ -94,7 +101,12 @@ impl App {
                 .process(&self.input, &self.time, &mut self.signals, delta);
 
             // 4. Render
-            self.canvas.clear(self.clear_color);
+            if let Some((nw, nh)) = self.canvas.take_pending_resize() {
+                self.canvas.resize(nw, nh);
+            }
+            if !self.skip_auto_clear {
+                self.canvas.clear(self.clear_color);
+            }
             self.tree
                 .draw(&self.input, &self.time, &mut self.signals, &mut self.canvas);
 

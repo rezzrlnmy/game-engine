@@ -1,4 +1,4 @@
-use crate::math::Vec2;
+use crate::math::{Vec2, Vec3};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11,6 +11,7 @@ pub enum SignalArg {
     Float(f64),
     String(String),
     Vec2(Vec2),
+    Vec3(Vec3),
 }
 
 impl From<bool> for SignalArg {
@@ -58,6 +59,12 @@ impl From<&str> for SignalArg {
 impl From<Vec2> for SignalArg {
     fn from(v: Vec2) -> Self {
         SignalArg::Vec2(v)
+    }
+}
+
+impl From<Vec3> for SignalArg {
+    fn from(v: Vec3) -> Self {
+        SignalArg::Vec3(v)
     }
 }
 

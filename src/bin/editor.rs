@@ -34,6 +34,12 @@ pub struct DraggedAsset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportMode {
+    Mode2D,
+    Mode3D,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayMode {
     Stopped,
     Playing,
@@ -44,13 +50,33 @@ pub enum PlayMode {
 pub enum ResolutionMode {
     Res320x240,
     Res640x360,
+    Res800x450,
+    Res960x540,
+    Res1280x720,
+    Res1600x900,
+    Res1920x1080,
 }
 
 impl ResolutionMode {
+    pub const ALL: [ResolutionMode; 7] = [
+        ResolutionMode::Res320x240,
+        ResolutionMode::Res640x360,
+        ResolutionMode::Res800x450,
+        ResolutionMode::Res960x540,
+        ResolutionMode::Res1280x720,
+        ResolutionMode::Res1600x900,
+        ResolutionMode::Res1920x1080,
+    ];
+
     pub fn dimensions(&self) -> (usize, usize) {
         match self {
             ResolutionMode::Res320x240 => (320, 240),
             ResolutionMode::Res640x360 => (640, 360),
+            ResolutionMode::Res800x450 => (800, 450),
+            ResolutionMode::Res960x540 => (960, 540),
+            ResolutionMode::Res1280x720 => (1280, 720),
+            ResolutionMode::Res1600x900 => (1600, 900),
+            ResolutionMode::Res1920x1080 => (1920, 1080),
         }
     }
 
@@ -58,6 +84,11 @@ impl ResolutionMode {
         match self {
             ResolutionMode::Res320x240 => "320 x 240",
             ResolutionMode::Res640x360 => "640 x 360",
+            ResolutionMode::Res800x450 => "800 x 450",
+            ResolutionMode::Res960x540 => "960 x 540 (qHD)",
+            ResolutionMode::Res1280x720 => "1280 x 720 (HD)",
+            ResolutionMode::Res1600x900 => "1600 x 900 (HD+)",
+            ResolutionMode::Res1920x1080 => "1920 x 1080 (FHD)",
         }
     }
 }
@@ -68,6 +99,7 @@ pub enum GizmoDragMode {
     TranslateFree,
     TranslateX,
     TranslateY,
+    TranslateZ,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,9 +141,18 @@ pub struct EditorApp {
     pub baseline_snapshot: Option<String>,
 
     // Editor Camera (independent from gameplay camera)
+    pub viewport_mode: ViewportMode,
     pub editor_camera_offset: Vec2,
     pub editor_camera_zoom: f32,
+    pub editor_cam_3d_target: Vec3,
+    pub editor_cam_3d_yaw: f32,
+    pub editor_cam_3d_pitch: f32,
+    pub editor_cam_3d_distance: f32,
+    pub editor_sky: SkySettings,
     pub use_editor_camera: bool,
+    pub show_grid_3d: bool,
+    pub wireframe_preview: bool,
+    pub pixelated_viewport: bool,
 
     // Rendering & Texture
     pub res_mode: ResolutionMode,
@@ -121,6 +162,7 @@ pub struct EditorApp {
     // Hierarchy & Selection
     pub selected_node: Option<NodeId>,
     pub node_counter: u64,
+    pub hierarchy_search: String,
 
     // Gizmo Interaction
     pub gizmo_mode: GizmoDragMode,
@@ -164,13 +206,7 @@ impl EditorApp {
         max_frames: Option<u64>,
         scene_path: Option<&str>,
     ) -> Self {
-        // Set dark theme style matching native Godot look
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-
-        let res_mode = ResolutionMode::Res320x240;
-        let (cw, ch) = res_mode.dimensions();
-        let mut canvas = Canvas::new(cw, ch);
-        canvas.clear(Color::DARK_GRAY);
+        apply_editor_theme(&cc.egui_ctx);
 
         let asset_dir = PathBuf::from("assets");
         ensure_asset_dir(&asset_dir);
@@ -187,6 +223,19 @@ impl EditorApp {
         };
 
         let node_counter = tree.next_id();
+        let initial_mode = if tree_has_3d_nodes(&tree) {
+            ViewportMode::Mode3D
+        } else {
+            ViewportMode::Mode2D
+        };
+        let res_mode = if initial_mode == ViewportMode::Mode3D {
+            ResolutionMode::Res1280x720
+        } else {
+            ResolutionMode::Res960x540
+        };
+        let (cw, ch) = res_mode.dimensions();
+        let mut canvas = Canvas::new(cw, ch);
+        canvas.clear(Color::DARK_GRAY);
 
         let mut app = Self {
             tree,
@@ -199,9 +248,18 @@ impl EditorApp {
             play_mode: PlayMode::Stopped,
             baseline_snapshot: None,
 
+            viewport_mode: initial_mode,
             editor_camera_offset: Vec2::ZERO,
             editor_camera_zoom: 1.0,
+            editor_cam_3d_target: Vec3::new(0.0, 0.5, 0.0),
+            editor_cam_3d_yaw: 0.62,
+            editor_cam_3d_pitch: 0.42,
+            editor_cam_3d_distance: 10.5,
+            editor_sky: SkySettings::default(),
             use_editor_camera: true,
+            show_grid_3d: true,
+            wireframe_preview: false,
+            pixelated_viewport: initial_mode == ViewportMode::Mode2D,
 
             res_mode,
             rgba_scratch: vec![0u8; cw * ch * 4],
@@ -209,6 +267,7 @@ impl EditorApp {
 
             selected_node: None,
             node_counter,
+            hierarchy_search: String::new(),
 
             gizmo_mode: GizmoDragMode::None,
             is_dragging_gizmo: false,
@@ -313,6 +372,99 @@ impl EditorApp {
                 }
             }
         }
+    }
+
+    pub fn compute_3d_editor_camera(&self) -> CameraState3D {
+        let aspect = self.canvas.width as f32 / self.canvas.height.max(1) as f32;
+        let cp = self.editor_cam_3d_pitch.clamp(-1.45, 1.45);
+        let offset = Vec3::new(
+            self.editor_cam_3d_distance * cp.cos() * self.editor_cam_3d_yaw.sin(),
+            self.editor_cam_3d_distance * cp.sin(),
+            self.editor_cam_3d_distance * cp.cos() * self.editor_cam_3d_yaw.cos(),
+        );
+        let eye = self.editor_cam_3d_target + offset;
+        CameraState3D::from_look_at(
+            eye,
+            self.editor_cam_3d_target,
+            Vec3::UP,
+            60.0f32.to_radians(),
+            aspect,
+            0.1,
+            200.0,
+        )
+    }
+
+    pub fn reset_editor_cameras(&mut self) {
+        self.editor_camera_offset = Vec2::ZERO;
+        self.editor_camera_zoom = 1.0;
+        self.editor_cam_3d_target = Vec3::new(0.0, 0.5, 0.0);
+        self.editor_cam_3d_yaw = 0.62;
+        self.editor_cam_3d_pitch = 0.42;
+        self.editor_cam_3d_distance = 10.5;
+    }
+
+    pub fn focus_selected_node(&mut self) {
+        let Some(id) = self.selected_node else {
+            return;
+        };
+        if self.viewport_mode == ViewportMode::Mode3D {
+            self.editor_cam_3d_target = self.tree.get_global_position_3d(id);
+            self.editor_cam_3d_distance = 6.5;
+        } else {
+            self.editor_camera_offset = self.tree.get_global_position(id);
+        }
+    }
+
+    pub fn new_scene_2d(&mut self) {
+        self.stop();
+        self.tree = create_default_scene();
+        self.selected_node = None;
+        self.current_scene_path = None;
+        self.viewport_mode = ViewportMode::Mode2D;
+        self.pixelated_viewport = true;
+        self.set_status("Created new 2D scene");
+    }
+
+    pub fn new_scene_3d(&mut self) {
+        self.stop();
+        self.tree = create_default_3d_scene();
+        self.selected_node = None;
+        self.current_scene_path = None;
+        self.viewport_mode = ViewportMode::Mode3D;
+        self.pixelated_viewport = false;
+        self.set_resolution(ResolutionMode::Res1280x720);
+        self.reset_editor_cameras();
+        self.set_status("Created new 3D scene");
+    }
+
+    pub fn add_mesh3d_with_texture(&mut self, texture_path: &Path, world_pos: Vec3) -> NodeId {
+        self.node_counter += 1;
+        let stem = texture_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Mesh".to_string());
+        let name = format!("{}_{}", stem, self.node_counter);
+        let path_str = normalize_asset_path(texture_path);
+
+        let mut mesh_node = MeshInstance3D::new(&name, "cube", Color::WHITE);
+        mesh_node.set_texture_source(&path_str);
+        let parent = self.selected_node.unwrap_or_else(|| {
+            self.tree
+                .root_id()
+                .unwrap_or_else(|| self.tree.set_root(Node3D::new("World3D")))
+        });
+        let id = self
+            .tree
+            .add_child(parent, mesh_node)
+            .expect("Failed to add textured MeshInstance3D");
+        self.tree.set_position_3d(id, world_pos);
+        self.tree.update_transforms();
+        self.selected_node = Some(id);
+        self.set_status(format!(
+            "Created textured MeshInstance3D '{}' with '{}'",
+            name, path_str
+        ));
+        id
     }
 
     pub fn add_sprite2d_with_texture(&mut self, texture_path: &Path, world_pos: Vec2) -> NodeId {
@@ -456,12 +608,21 @@ impl EditorApp {
         let name = format!("{}_{}", class_name, self.node_counter);
         let boxed_node = self.registry.create(class_name, &name)?;
         let parent = self.selected_node.unwrap_or_else(|| {
-            self.tree
-                .root_id()
-                .unwrap_or_else(|| self.tree.set_root(Node2D::new("World")))
+            self.tree.root_id().unwrap_or_else(|| {
+                if is_3d_class(class_name) {
+                    self.tree.set_root(Node3D::new("World3D"))
+                } else {
+                    self.tree.set_root(Node2D::new("World"))
+                }
+            })
         });
         let id = self.tree.add_child(parent, boxed_node)?;
-        self.tree.set_position(id, Vec2::new(100.0, 100.0));
+        if is_3d_class(class_name) {
+            self.tree.set_position_3d(id, Vec3::new(0.0, 0.5, 0.0));
+            self.viewport_mode = ViewportMode::Mode3D;
+        } else {
+            self.tree.set_position(id, Vec2::new(100.0, 100.0));
+        }
         self.tree.update_transforms();
         self.selected_node = Some(id);
         self.set_status(format!("Added {}", name));
@@ -473,7 +634,12 @@ impl EditorApp {
         let name = format!("{}_{}", class_name, self.node_counter);
         let boxed_node = self.registry.create(class_name, &name)?;
         let id = self.tree.add_child(parent_id, boxed_node)?;
-        self.tree.set_position(id, Vec2::new(20.0, 20.0));
+        if is_3d_class(class_name) {
+            self.tree.set_position_3d(id, Vec3::new(1.0, 0.5, 0.0));
+            self.viewport_mode = ViewportMode::Mode3D;
+        } else {
+            self.tree.set_position(id, Vec2::new(20.0, 20.0));
+        }
         self.tree.update_transforms();
         self.selected_node = Some(id);
         self.set_status(format!("Added child {}", name));
@@ -527,6 +693,11 @@ impl EditorApp {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read file '{}': {}", path, e))?;
         let loaded_tree = SceneSerializer::load_from_string(&content)?;
+        self.viewport_mode = if tree_has_3d_nodes(&loaded_tree) {
+            ViewportMode::Mode3D
+        } else {
+            ViewportMode::Mode2D
+        };
         self.tree = loaded_tree;
         self.selected_node = None;
         self.current_scene_path = Some(path.to_string());
@@ -535,13 +706,80 @@ impl EditorApp {
     }
 }
 
+pub fn apply_editor_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(24, 27, 33);
+    visuals.panel_fill = Color32::from_rgb(29, 33, 40);
+    visuals.extreme_bg_color = Color32::from_rgb(18, 20, 25);
+    visuals.faint_bg_color = Color32::from_rgb(35, 40, 49);
+    visuals.selection.bg_fill = Color32::from_rgb(48, 92, 152);
+    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::from_rgb(100, 175, 255));
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(35, 39, 48);
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, Color32::from_rgb(54, 60, 74));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 47, 58);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(60, 67, 82));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(54, 61, 76);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(102, 138, 190));
+    visuals.widgets.active.bg_fill = Color32::from_rgb(46, 86, 142);
+
+    let rounding = egui::CornerRadius::same(4);
+    visuals.window_corner_radius = rounding;
+    visuals.widgets.noninteractive.corner_radius = rounding;
+    visuals.widgets.inactive.corner_radius = rounding;
+    visuals.widgets.hovered.corner_radius = rounding;
+    visuals.widgets.active.corner_radius = rounding;
+
+    let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
+    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.window_margin = egui::Margin::same(8);
+    ctx.set_style(style);
+}
+
+pub fn is_3d_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Node3D"
+            | "MeshInstance3D"
+            | "Water3D"
+            | "Camera3D"
+            | "DirectionalLight3D"
+            | "PointLight3D"
+            | "CharacterBody3D"
+            | "Collider3D"
+            | "Area3D"
+    )
+}
+
+pub fn tree_has_3d_nodes(tree: &SceneTree) -> bool {
+    tree.nodes().values().any(|entry| {
+        let node_ref = entry.node.borrow();
+        node_ref
+            .as_reflect()
+            .map(|r| is_3d_class(r.class_name()))
+            .unwrap_or(false)
+    })
+}
+
 pub fn duplicate_subtree(
     tree: &mut SceneTree,
     registry: &NodeRegistry,
     target_id: NodeId,
 ) -> Option<NodeId> {
     let parent_id = tree.get_entry(target_id)?.parent?;
-    duplicate_subtree_recursive(tree, registry, target_id, parent_id, Vec2::new(16.0, 16.0))
+    let is_3d = {
+        let entry = tree.get_entry(target_id)?;
+        let node_ref = entry.node.borrow();
+        node_ref
+            .as_reflect()
+            .map(|r| is_3d_class(r.class_name()))
+            .unwrap_or(false)
+    };
+    let offset_2d = if is_3d { Vec2::ZERO } else { Vec2::new(16.0, 16.0) };
+    let offset_3d = if is_3d { Vec3::new(1.5, 0.0, 0.0) } else { Vec3::ZERO };
+    duplicate_subtree_recursive(tree, registry, target_id, parent_id, offset_2d, offset_3d)
 }
 
 fn duplicate_subtree_recursive(
@@ -549,9 +787,10 @@ fn duplicate_subtree_recursive(
     registry: &NodeRegistry,
     source_id: NodeId,
     parent_id: NodeId,
-    offset: Vec2,
+    offset_2d: Vec2,
+    offset_3d: Vec3,
 ) -> Option<NodeId> {
-    let (class_name, name, props, local_tf, z_index, is_visible, children) = {
+    let (class_name, name, props, local_tf, local_tf_3d, z_index, is_visible, children) = {
         let entry = tree.get_entry(source_id)?;
         let node_ref = entry.node.borrow();
         let class_name = node_ref
@@ -567,6 +806,7 @@ fn duplicate_subtree_recursive(
             entry.name.clone(),
             props,
             entry.local_transform,
+            entry.local_transform_3d,
             entry.z_index,
             entry.is_visible,
             entry.children.clone(),
@@ -582,16 +822,24 @@ fn duplicate_subtree_recursive(
     }
 
     let new_id = tree.add_child(parent_id, new_node)?;
-    tree.set_position(new_id, local_tf.origin + offset);
+    tree.set_position(new_id, local_tf.origin + offset_2d);
     tree.set_rotation(new_id, local_tf.rotation);
     tree.set_scale(new_id, local_tf.scale);
+    tree.set_transform_3d(
+        new_id,
+        Transform3D::from_prs(
+            local_tf_3d.position + offset_3d,
+            local_tf_3d.rotation,
+            local_tf_3d.scale,
+        ),
+    );
     if let Some(entry) = tree.get_entry_mut(new_id) {
         entry.z_index = z_index;
         entry.is_visible = is_visible;
     }
 
     for child_id in children {
-        duplicate_subtree_recursive(tree, registry, child_id, new_id, Vec2::ZERO);
+        duplicate_subtree_recursive(tree, registry, child_id, new_id, Vec2::ZERO, Vec3::ZERO);
     }
 
     Some(new_id)
@@ -732,8 +980,12 @@ impl eframe::App for EditorApp {
         }
 
         // Keyboard Shortcuts
-        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        let wants_kb = ctx.wants_keyboard_input();
+        if !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             self.delete_selected();
+        }
+        if !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.focus_selected_node();
         }
         if ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::D)) {
             self.duplicate_selected();
@@ -766,25 +1018,52 @@ impl eframe::App for EditorApp {
         // ==========================================
         // Phase 2: Render Software Canvas
         // ==========================================
-        self.canvas.clear(Color::DARK_GRAY);
-        if self.use_editor_camera || self.play_mode != PlayMode::Playing {
-            self.canvas
-                .set_camera_override(self.editor_camera_offset, self.editor_camera_zoom);
+        if self.viewport_mode == ViewportMode::Mode3D {
+            self.canvas.clear(Color::DARK_GRAY);
+            if self.use_editor_camera || self.play_mode != PlayMode::Playing {
+                let cam_3d = self.compute_3d_editor_camera();
+                self.canvas.set_camera_3d_override(cam_3d);
+            } else {
+                self.canvas.clear_camera_3d_override();
+            }
+            self.canvas.render_3d.wireframe_override = self.wireframe_preview;
+            self.canvas.render_3d.directional_lights = vec![DirectionalLight::default()];
+            self.canvas.render_3d.point_lights.clear();
+            let sky = self.editor_sky;
+            self.canvas.draw_sky_3d(&sky);
+            if self.show_grid_3d && (self.use_editor_camera || self.play_mode != PlayMode::Playing) {
+                self.canvas
+                    .draw_grid_3d(12, 1.0, Color::rgb(65, 72, 88), true);
+            }
+            self.tree
+                .draw(&self.input, &self.time, &mut self.signals, &mut self.canvas);
         } else {
-            self.canvas.clear_camera_override();
+            self.canvas.render_3d.wireframe_override = false;
+            self.canvas.clear_camera_3d_override();
+            self.canvas.clear(Color::DARK_GRAY);
+            if self.use_editor_camera || self.play_mode != PlayMode::Playing {
+                self.canvas
+                    .set_camera_override(self.editor_camera_offset, self.editor_camera_zoom);
+            } else {
+                self.canvas.clear_camera_override();
+            }
+            self.tree
+                .draw(&self.input, &self.time, &mut self.signals, &mut self.canvas);
         }
-        self.tree
-            .draw(&self.input, &self.time, &mut self.signals, &mut self.canvas);
 
         // ==========================================
-        // Phase 3: Update Viewport Texture (Nearest-Neighbor)
+        // Phase 3: Update Viewport Texture
         // ==========================================
         self.canvas.copy_to_rgba8(&mut self.rgba_scratch);
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
             [self.canvas.width, self.canvas.height],
             &self.rgba_scratch,
         );
-        let texture_options = egui::TextureOptions::NEAREST;
+        let texture_options = if self.pixelated_viewport {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
         if let Some(tex) = &mut self.viewport_texture {
             tex.set(color_image, texture_options);
         } else {
@@ -801,160 +1080,237 @@ impl eframe::App for EditorApp {
         // 5. Viewport (tengah)
         // ==========================================
 
-        // --- 1. Toolbar (atas) ---
+        // --- 1. Menu Bar & Toolbar ---
+        let mut menu_add_class: Option<String> = None;
         egui::TopBottomPanel::top("toolbar")
             .resizable(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                egui::menu::bar(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("NODUS ENGINE")
+                        egui::RichText::new("NODUS")
                             .strong()
-                            .color(Color32::from_rgb(90, 160, 240)),
+                            .color(Color32::from_rgb(100, 175, 255)),
                     );
                     ui.separator();
 
-                    // Play / Pause / Stop Buttons
+                    ui.menu_button("File", |ui| {
+                        if ui.button("New 2D Scene").clicked() {
+                            self.new_scene_2d();
+                            ui.close_menu();
+                        }
+                        if ui.button("New 3D Scene").clicked() {
+                            self.new_scene_3d();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Open Scene...").clicked() {
+                            self.file_dialog_mode = FileDialogMode::Open;
+                            if self.file_dialog_path.is_empty() {
+                                self.file_dialog_path = self
+                                    .current_scene_path
+                                    .clone()
+                                    .unwrap_or_else(|| "level.nodus".to_string());
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Save Scene (Ctrl+S)").clicked() {
+                            let path = self
+                                .current_scene_path
+                                .clone()
+                                .unwrap_or_else(|| "level.nodus".to_string());
+                            let _ = self.save_scene_to_path(&path);
+                            ui.close_menu();
+                        }
+                        if ui.button("Save Scene As...").clicked() {
+                            self.file_dialog_mode = FileDialogMode::Save;
+                            if self.file_dialog_path.is_empty() {
+                                self.file_dialog_path = self
+                                    .current_scene_path
+                                    .clone()
+                                    .unwrap_or_else(|| "level.nodus".to_string());
+                            }
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Add", |ui| {
+                        ui.label(egui::RichText::new("3D Nodes").small().weak());
+                        for cname in [
+                            "Node3D",
+                            "MeshInstance3D",
+                            "Water3D",
+                            "Camera3D",
+                            "DirectionalLight3D",
+                            "PointLight3D",
+                            "CharacterBody3D",
+                            "Collider3D",
+                            "Area3D",
+                        ] {
+                            if ui.button(cname).clicked() {
+                                menu_add_class = Some(cname.to_string());
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("2D Nodes").small().weak());
+                        for cname in [
+                            "Node2D",
+                            "Sprite2D",
+                            "Camera2D",
+                            "CharacterBody2D",
+                            "Area2D",
+                            "Label",
+                            "Timer",
+                        ] {
+                            if ui.button(cname).clicked() {
+                                menu_add_class = Some(cname.to_string());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("View", |ui| {
+                        ui.menu_button("Resolution", |ui| {
+                            for mode in ResolutionMode::ALL {
+                                if ui
+                                    .selectable_label(self.res_mode == mode, mode.label())
+                                    .clicked()
+                                {
+                                    self.set_resolution(mode);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.show_grid_3d, "Show 3D Grid");
+                        ui.checkbox(&mut self.wireframe_preview, "Wireframe Preview");
+                        ui.checkbox(&mut self.pixelated_viewport, "Pixelated Filtering");
+                        ui.checkbox(&mut self.use_editor_camera, "Use Editor Camera");
+                        ui.separator();
+                        if ui.button("Focus Selected (F)").clicked() {
+                            self.focus_selected_node();
+                            ui.close_menu();
+                        }
+                        if ui.button("Reset Camera").clicked() {
+                            self.reset_editor_cameras();
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(format!(
+                            "{:.0} FPS  |  {} tris  |  {} nodes",
+                            self.fps,
+                            self.canvas.render_3d.triangles_drawn,
+                            self.tree.node_count()
+                        ));
+                    });
+                });
+
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    // Viewport Mode Toggle
+                    ui.selectable_value(&mut self.viewport_mode, ViewportMode::Mode2D, "2D");
+                    ui.selectable_value(&mut self.viewport_mode, ViewportMode::Mode3D, "3D");
+                    ui.separator();
+
+                    // Resolution Dropdown
+                    egui::ComboBox::from_id_salt("toolbar_res")
+                        .selected_text(self.res_mode.label())
+                        .width(135.0)
+                        .show_ui(ui, |ui| {
+                            for mode in ResolutionMode::ALL {
+                                if ui
+                                    .selectable_value(&mut self.res_mode, mode, mode.label())
+                                    .clicked()
+                                {
+                                    self.set_resolution(mode);
+                                }
+                            }
+                        });
+
+                    if self.viewport_mode == ViewportMode::Mode3D {
+                        ui.separator();
+                        ui.toggle_value(&mut self.show_grid_3d, "Grid");
+                        ui.toggle_value(&mut self.wireframe_preview, "Wire");
+                    }
+
+                    ui.separator();
+
+                    // Transport Controls
                     let is_playing = self.play_mode == PlayMode::Playing;
                     let is_paused = self.play_mode == PlayMode::Paused;
                     let is_stopped = self.play_mode == PlayMode::Stopped;
 
-                    let play_btn = ui.add_enabled(
-                        !is_playing,
-                        egui::Button::new(if is_playing {
-                            "▶ Playing"
-                        } else {
-                            "▶ Play"
-                        })
-                        .fill(if is_playing {
-                            Color32::from_rgb(30, 100, 45)
-                        } else {
-                            Color32::from_rgb(45, 50, 60)
-                        }),
-                    );
-                    if play_btn.clicked() {
+                    if ui
+                        .add_enabled(
+                            !is_playing,
+                            egui::Button::new(if is_playing { "Playing" } else { "Play" }).fill(
+                                if is_playing {
+                                    Color32::from_rgb(34, 108, 62)
+                                } else {
+                                    Color32::from_rgb(44, 50, 62)
+                                },
+                            ),
+                        )
+                        .clicked()
+                    {
                         self.play();
                     }
 
-                    let pause_btn = ui.add_enabled(
-                        !is_stopped,
-                        egui::Button::new(if is_paused { "⏸ Paused" } else { "⏸ Pause" }).fill(
-                            if is_paused {
-                                Color32::from_rgb(120, 95, 20)
-                            } else {
-                                Color32::from_rgb(45, 50, 60)
-                            },
-                        ),
-                    );
-                    if pause_btn.clicked() {
+                    if ui
+                        .add_enabled(
+                            !is_stopped,
+                            egui::Button::new(if is_paused { "Resume" } else { "Pause" }).fill(
+                                if is_paused {
+                                    Color32::from_rgb(130, 98, 28)
+                                } else {
+                                    Color32::from_rgb(44, 50, 62)
+                                },
+                            ),
+                        )
+                        .clicked()
+                    {
                         self.pause();
                     }
 
-                    let stop_btn = ui.add_enabled(
-                        !is_stopped,
-                        egui::Button::new("⏹ Stop").fill(if !is_stopped {
-                            Color32::from_rgb(110, 35, 35)
-                        } else {
-                            Color32::from_rgb(45, 50, 60)
-                        }),
-                    );
-                    if stop_btn.clicked() {
+                    if ui
+                        .add_enabled(
+                            !is_stopped,
+                            egui::Button::new("Stop").fill(if !is_stopped {
+                                Color32::from_rgb(120, 42, 46)
+                            } else {
+                                Color32::from_rgb(44, 50, 62)
+                            }),
+                        )
+                        .clicked()
+                    {
                         self.stop();
                     }
 
                     ui.separator();
-
-                    // File Operations (Save / Open Scene)
-                    if ui.button("💾 Save Scene").clicked() {
-                        self.file_dialog_mode = FileDialogMode::Save;
-                        if self.file_dialog_path.is_empty() {
-                            self.file_dialog_path = self
-                                .current_scene_path
-                                .clone()
-                                .unwrap_or_else(|| "level.nodus".to_string());
-                        }
-                    }
-
-                    if ui.button("📂 Open Scene").clicked() {
-                        self.file_dialog_mode = FileDialogMode::Open;
-                        if self.file_dialog_path.is_empty() {
-                            self.file_dialog_path = self
-                                .current_scene_path
-                                .clone()
-                                .unwrap_or_else(|| "level.nodus".to_string());
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Mode Badge
-                    match self.play_mode {
-                        PlayMode::Stopped => {
-                            ui.colored_label(Color32::LIGHT_GRAY, "MODE: STOPPED");
-                        }
-                        PlayMode::Playing => {
-                            ui.colored_label(
-                                Color32::from_rgb(80, 230, 100),
-                                "MODE: RUNNING (60 FPS)",
-                            );
-                        }
-                        PlayMode::Paused => {
-                            ui.colored_label(Color32::from_rgb(240, 200, 60), "MODE: PAUSED");
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Internal Resolution Selector
-                    egui::ComboBox::from_label("Internal Res")
-                        .selected_text(self.res_mode.label())
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut self.res_mode,
-                                    ResolutionMode::Res320x240,
-                                    ResolutionMode::Res320x240.label(),
-                                )
-                                .clicked()
-                            {
-                                self.set_resolution(ResolutionMode::Res320x240);
-                            }
-                            if ui
-                                .selectable_value(
-                                    &mut self.res_mode,
-                                    ResolutionMode::Res640x360,
-                                    ResolutionMode::Res640x360.label(),
-                                )
-                                .clicked()
-                            {
-                                self.set_resolution(ResolutionMode::Res640x360);
-                            }
-                        });
-
-                    ui.separator();
-
-                    // Camera Controls in Toolbar
-                    ui.checkbox(&mut self.use_editor_camera, "Editor Camera");
                     if ui.button("Reset Cam").clicked() {
-                        self.editor_camera_offset = Vec2::ZERO;
-                        self.editor_camera_zoom = 1.0;
+                        self.reset_editor_cameras();
+                    }
+                    if ui
+                        .add_enabled(self.selected_node.is_some(), egui::Button::new("Focus"))
+                        .clicked()
+                    {
+                        self.focus_selected_node();
                     }
 
                     if let Some((ref msg, time)) = self.status_banner {
                         if time.elapsed().as_secs() < 4 {
                             ui.separator();
-                            ui.colored_label(Color32::from_rgb(100, 220, 255), msg);
+                            ui.colored_label(Color32::from_rgb(120, 200, 255), msg);
                         }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!(
-                            "{:.0} FPS | Nodes: {}",
-                            self.fps,
-                            self.tree.node_count()
-                        ));
-                    });
                 });
             });
+
+        if let Some(cname) = menu_add_class {
+            self.add_node_by_class(&cname);
+        }
 
         // Auto-refresh asset check
         self.check_auto_refresh_assets();
@@ -965,24 +1321,24 @@ impl eframe::App for EditorApp {
         let mut asset_browser_assign_selected = None;
         egui::TopBottomPanel::bottom("asset_browser")
             .resizable(true)
-            .default_height(170.0)
+            .default_height(155.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("📁 Asset Browser").strong());
+                    ui.label(egui::RichText::new("Assets").strong());
 
                     let is_at_root = self.current_asset_dir == self.asset_dir;
                     if ui
-                        .add_enabled(!is_at_root, egui::Button::new("⬆ Up"))
+                        .add_enabled(!is_at_root, egui::Button::new("Up"))
                         .on_hover_text("Go to parent directory")
                         .clicked()
                     {
                         self.navigate_asset_up();
                     }
 
-                    ui.label(format!("Path: {}", self.current_asset_dir.display()));
+                    ui.weak(format!("{}", self.current_asset_dir.display()));
 
                     if ui
-                        .button("🔄 Refresh")
+                        .button("Refresh")
                         .on_hover_text("Refresh folder & reload thumbnails")
                         .clicked()
                     {
@@ -990,37 +1346,36 @@ impl eframe::App for EditorApp {
                     }
 
                     ui.separator();
-                    ui.label("Filter:");
                     ui.selectable_value(&mut self.asset_filter, AssetFilter::All, "All");
                     ui.selectable_value(
                         &mut self.asset_filter,
                         AssetFilter::Images,
-                        "🖼 Images (.png)",
+                        "Images (.png)",
                     );
                     ui.selectable_value(
                         &mut self.asset_filter,
                         AssetFilter::Scenes,
-                        "📦 Scenes (.nodus)",
+                        "Scenes (.nodus)",
                     );
 
                     ui.separator();
                     ui.add(
                         egui::TextEdit::singleline(&mut self.asset_search_query)
-                            .hint_text("🔍 Search...")
-                            .desired_width(110.0),
+                            .hint_text("Filter files...")
+                            .desired_width(120.0),
                     );
 
                     if let Some(ref sel) = self.selected_asset {
                         let ext = sel.extension().and_then(|s| s.to_str()).unwrap_or("");
                         if ext == "nodus" {
-                            if ui.button("📂 Load Selected Scene").clicked() {
+                            if ui.button("Open Scene").clicked() {
                                 asset_browser_load_scene = Some(sel.display().to_string());
                             }
                         } else if ext == "png" {
                             if let Some(sel_node) = self.selected_node {
                                 if ui
-                                    .button("📥 Assign to Selected Node")
-                                    .on_hover_text("Assign this texture to currently selected node")
+                                    .button("Assign to Node")
+                                    .on_hover_text("Assign texture to selected node")
                                     .clicked()
                                 {
                                     asset_browser_assign_selected = Some((sel_node, sel.clone()));
@@ -1133,21 +1488,21 @@ impl eframe::App for EditorApp {
                                         Color32::WHITE,
                                     );
                                 } else {
-                                    let icon_str = if asset.is_dir {
-                                        "📁"
+                                    let (tag_str, tag_col) = if asset.is_dir {
+                                        ("DIR", Color32::from_rgb(130, 175, 235))
                                     } else if is_image {
-                                        "🖼"
+                                        ("PNG", Color32::from_rgb(110, 215, 155))
                                     } else if asset.name.ends_with(".nodus") {
-                                        "📦"
+                                        ("SCN", Color32::from_rgb(185, 140, 240))
                                     } else {
-                                        "📄"
+                                        ("FILE", Color32::from_rgb(160, 168, 182))
                                     };
                                     painter.text(
                                         preview_rect.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        icon_str,
-                                        egui::FontId::proportional(26.0),
-                                        Color32::WHITE,
+                                        tag_str,
+                                        egui::FontId::monospace(14.0),
+                                        tag_col,
                                     );
                                 }
 
@@ -1193,13 +1548,13 @@ impl eframe::App for EditorApp {
                                             ui.separator();
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "💡 Drag into Viewport to create Sprite2D",
+                                                    "Drag to Viewport to add node",
                                                 )
                                                 .color(Color32::from_rgb(100, 220, 120)),
                                             );
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "💡 Drag to Inspector texture slot to replace",
+                                                    "Drag to Inspector texture slot to assign",
                                                 )
                                                 .color(Color32::from_rgb(100, 200, 255)),
                                             );
@@ -1223,34 +1578,56 @@ impl eframe::App for EditorApp {
             self.assign_texture_to_node(node_id, &tex_path);
         }
 
-        // --- 3. Hierarchy (kiri) ---
+        // --- 3. Hierarchy (Left) ---
         let mut hierarchy_action = None;
         egui::SidePanel::left("hierarchy")
             .resizable(true)
-            .default_width(240.0)
+            .default_width(245.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("🌳 Hierarchy");
+                    ui.label(egui::RichText::new("Scene Hierarchy").strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(format!("{} nodes", self.tree.node_count()));
+                        ui.weak(format!("{}", self.tree.node_count()));
                     });
                 });
-                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hierarchy_search)
+                        .hint_text("Filter nodes...")
+                        .desired_width(f32::INFINITY),
+                );
 
-                // Quick buttons: + Add Sprite2D, + Add Node, Duplicate, Delete
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("➕ Add Sprite2D")
-                        .on_hover_text("Add a new Sprite2D node")
-                        .clicked()
-                    {
-                        hierarchy_action = Some(HierarchyAction::AddSprite2D);
-                    }
-
-                    ui.menu_button("➕ Add Node", |ui| {
-                        for cname in self.registry.registered_classes() {
-                            if ui.button(&cname).clicked() {
-                                hierarchy_action = Some(HierarchyAction::AddNode(cname));
+                    ui.menu_button("+ Add", |ui| {
+                        ui.label(egui::RichText::new("3D").small().weak());
+                        for cname in [
+                            "Node3D",
+                            "MeshInstance3D",
+                            "Water3D",
+                            "Camera3D",
+                            "DirectionalLight3D",
+                            "PointLight3D",
+                            "CharacterBody3D",
+                            "Collider3D",
+                            "Area3D",
+                        ] {
+                            if ui.button(cname).clicked() {
+                                hierarchy_action = Some(HierarchyAction::AddNode(cname.to_string()));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("2D").small().weak());
+                        for cname in [
+                            "Node2D",
+                            "Sprite2D",
+                            "Camera2D",
+                            "CharacterBody2D",
+                            "Area2D",
+                            "Label",
+                            "Timer",
+                        ] {
+                            if ui.button(cname).clicked() {
+                                hierarchy_action = Some(HierarchyAction::AddNode(cname.to_string()));
                                 ui.close_menu();
                             }
                         }
@@ -1258,7 +1635,7 @@ impl eframe::App for EditorApp {
 
                     let has_sel = self.selected_node.is_some();
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("📋 Duplicate"))
+                        .add_enabled(has_sel, egui::Button::new("Duplicate"))
                         .on_hover_text("Duplicate selected node (Ctrl+D)")
                         .clicked()
                     {
@@ -1268,7 +1645,7 @@ impl eframe::App for EditorApp {
                     }
 
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("🗑 Delete"))
+                        .add_enabled(has_sel, egui::Button::new("Delete"))
                         .on_hover_text("Delete selected node (Del)")
                         .clicked()
                     {
@@ -1279,6 +1656,7 @@ impl eframe::App for EditorApp {
                 });
                 ui.separator();
 
+                let filter_q = self.hierarchy_search.trim().to_lowercase();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(root_id) = self.tree.root_id() {
                         render_hierarchy_tree(
@@ -1288,22 +1666,20 @@ impl eframe::App for EditorApp {
                             root_id,
                             0,
                             &self.selected_node,
+                            &filter_q,
                             &mut hierarchy_action,
                         );
                     } else {
                         ui.weak("Empty scene tree.");
-                        if ui.button("Create Root (World)").clicked() {
-                            self.tree.set_root(Node2D::new("World"));
+                        if ui.button("Create Root").clicked() {
+                            if self.viewport_mode == ViewportMode::Mode3D {
+                                self.tree.set_root(Node3D::new("World3D"));
+                            } else {
+                                self.tree.set_root(Node2D::new("World"));
+                            }
                         }
                     }
                 });
-
-                if self.selected_node.is_some() {
-                    ui.separator();
-                    if ui.button("Deselect Node").clicked() {
-                        self.selected_node = None;
-                    }
-                }
             });
 
         // Execute any hierarchy action outside recursive traversal
@@ -1330,13 +1706,13 @@ impl eframe::App for EditorApp {
             }
         }
 
-        // --- 4. Inspector (kanan) ---
+        // --- 4. Inspector (Right) ---
         let mut dropped_texture_to_node = None;
         egui::SidePanel::right("inspector")
             .resizable(true)
-            .default_width(280.0)
+            .default_width(290.0)
             .show(ctx, |ui| {
-                ui.heading("⚙ Inspector");
+                ui.label(egui::RichText::new("Inspector").strong());
                 ui.separator();
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1350,12 +1726,8 @@ impl eframe::App for EditorApp {
                             &mut dropped_texture_to_node,
                         );
                     } else {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(20.0);
-                            ui.weak("Select a node in the Hierarchy");
-                            ui.weak("or click an object in the Viewport");
-                            ui.weak("to view and edit properties.");
-                        });
+                        ui.add_space(16.0);
+                        ui.weak("Select a node in the Hierarchy or click in the Viewport to inspect its properties.");
                     }
                 });
             });
@@ -1367,23 +1739,42 @@ impl eframe::App for EditorApp {
 
         // --- 5. Viewport (tengah) ---
         let mut dropped_viewport_asset: Option<(PathBuf, Vec2)> = None;
+        let mut dropped_viewport_asset_3d: Option<(PathBuf, Vec3)> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("🖥 Viewport").strong());
-                let cam_name = if self.use_editor_camera {
-                    "Editor Camera"
+                let mode_tag = if self.viewport_mode == ViewportMode::Mode3D {
+                    "3D"
                 } else {
-                    "Gameplay Camera"
+                    "2D"
                 };
-                ui.weak(format!(
-                    "| Camera: {} | Cam Pos: ({:.0}, {:.0}) | Zoom: {:.2}x | Res: {}x{}",
-                    cam_name,
-                    self.editor_camera_offset.x,
-                    self.editor_camera_offset.y,
-                    self.editor_camera_zoom,
-                    self.canvas.width,
-                    self.canvas.height
-                ));
+                ui.label(egui::RichText::new(format!("Viewport ({})", mode_tag)).strong());
+                let cam_name = if self.use_editor_camera {
+                    "Editor"
+                } else {
+                    "Gameplay"
+                };
+                if self.viewport_mode == ViewportMode::Mode3D {
+                    ui.weak(format!(
+                        "{} Cam | Target ({:.1}, {:.1}, {:.1}) | Dist {:.1} | {}x{}",
+                        cam_name,
+                        self.editor_cam_3d_target.x,
+                        self.editor_cam_3d_target.y,
+                        self.editor_cam_3d_target.z,
+                        self.editor_cam_3d_distance,
+                        self.canvas.width,
+                        self.canvas.height
+                    ));
+                } else {
+                    ui.weak(format!(
+                        "{} Cam | Pos ({:.0}, {:.0}) | {:.2}x | {}x{}",
+                        cam_name,
+                        self.editor_camera_offset.x,
+                        self.editor_camera_offset.y,
+                        self.editor_camera_zoom,
+                        self.canvas.width,
+                        self.canvas.height
+                    ));
+                }
             });
             ui.separator();
 
@@ -1479,14 +1870,182 @@ impl eframe::App for EditorApp {
                             );
 
                             if just_released {
-                                dropped_viewport_asset =
-                                    Some((dragged.path.clone(), world_pos));
+                                if self.viewport_mode == ViewportMode::Mode3D {
+                                    let u = (pos.x - rect.left()) / rect.width();
+                                    let v = (pos.y - rect.top()) / rect.height();
+                                    let screen_pt = Vec2::new(u * canvas_w, v * canvas_h);
+                                    let world_3d = self
+                                        .canvas
+                                        .screen_to_ray_3d(screen_pt)
+                                        .and_then(|ray| {
+                                            ray.intersect_plane(Vec3::ZERO, Vec3::UP)
+                                                .map(|t| ray.point_at(t))
+                                        })
+                                        .unwrap_or(self.editor_cam_3d_target);
+                                    dropped_viewport_asset_3d = Some((
+                                        dragged.path.clone(),
+                                        Vec3::new(world_3d.x, 0.5, world_3d.z),
+                                    ));
+                                } else {
+                                    dropped_viewport_asset =
+                                        Some((dragged.path.clone(), world_pos));
+                                }
                             }
                         }
                     }
                 }
 
-                if self.dragged_asset.is_none() {
+                if self.dragged_asset.is_none() && self.viewport_mode == ViewportMode::Mode3D {
+                    let project_egui_3d = |wp: Vec3| -> Option<egui::Pos2> {
+                        let (cp, ndc_z) = self.canvas.project_3d_to_screen(wp)?;
+                        if ndc_z < 0.0 || ndc_z > 1.0 {
+                            return None;
+                        }
+                        Some(egui::pos2(
+                            rect.left() + (cp.x / canvas_w) * rect.width(),
+                            rect.top() + (cp.y / canvas_h) * rect.height(),
+                        ))
+                    };
+                    let egui_to_canvas_3d = |egui_pos: egui::Pos2| -> Vec2 {
+                        Vec2::new(
+                            ((egui_pos.x - rect.left()) / rect.width()) * canvas_w,
+                            ((egui_pos.y - rect.top()) / rect.height()) * canvas_h,
+                        )
+                    };
+
+                    // Draw 3D Gizmo handles for selected 3D node
+                    let mut gizmo_handles: Option<(egui::Pos2, Option<egui::Pos2>, Option<egui::Pos2>, Option<egui::Pos2>)> = None;
+                    if let Some(sel_id) = self.selected_node {
+                        let sel_is_3d = self
+                            .tree
+                            .get_entry(sel_id)
+                            .map(|e| {
+                                e.node
+                                    .borrow()
+                                    .as_reflect()
+                                    .map(|r| is_3d_class(r.class_name()))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if sel_is_3d {
+                            let wp = self.tree.get_global_position_3d(sel_id);
+                            if let Some(origin_s) = project_egui_3d(wp) {
+                                let px_end = project_egui_3d(wp + Vec3::RIGHT * 1.4);
+                                let py_end = project_egui_3d(wp + Vec3::UP * 1.4);
+                                let pz_end = project_egui_3d(wp + Vec3::BACK * 1.4);
+
+                                if let Some(xe) = px_end {
+                                    painter.line_segment(
+                                        [origin_s, xe],
+                                        egui::Stroke::new(2.5f32, Color32::from_rgb(240, 70, 70)),
+                                    );
+                                    painter.circle_filled(xe, 5.0, Color32::from_rgb(240, 70, 70));
+                                }
+                                if let Some(ye) = py_end {
+                                    painter.line_segment(
+                                        [origin_s, ye],
+                                        egui::Stroke::new(2.5f32, Color32::from_rgb(70, 225, 95)),
+                                    );
+                                    painter.circle_filled(ye, 5.0, Color32::from_rgb(70, 225, 95));
+                                }
+                                if let Some(ze) = pz_end {
+                                    painter.line_segment(
+                                        [origin_s, ze],
+                                        egui::Stroke::new(2.5f32, Color32::from_rgb(80, 145, 245)),
+                                    );
+                                    painter.circle_filled(ze, 5.0, Color32::from_rgb(80, 145, 245));
+                                }
+                                painter.circle_filled(origin_s, 6.0, Color32::from_rgb(255, 220, 45));
+                                gizmo_handles = Some((origin_s, px_end, py_end, pz_end));
+                            }
+                        }
+                    }
+
+                    // 3D Camera Orbit (Right-drag or Alt+Left-drag) & Pan (Middle-drag)
+                    let is_orbit = response.dragged_by(egui::PointerButton::Secondary)
+                        || (ui.input(|i| i.modifiers.alt)
+                            && response.dragged_by(egui::PointerButton::Primary));
+                    let is_pan = response.dragged_by(egui::PointerButton::Middle);
+
+                    if is_orbit {
+                        let d = response.drag_delta();
+                        self.editor_cam_3d_yaw -= d.x * 0.008;
+                        self.editor_cam_3d_pitch =
+                            (self.editor_cam_3d_pitch + d.y * 0.008).clamp(-1.45, 1.45);
+                    } else if is_pan {
+                        let d = response.drag_delta();
+                        let cam = self.compute_3d_editor_camera();
+                        let right = Vec3::new(cam.view.cols[0][0], cam.view.cols[1][0], cam.view.cols[2][0]);
+                        let up = Vec3::new(cam.view.cols[0][1], cam.view.cols[1][1], cam.view.cols[2][1]);
+                        let pan_scale = self.editor_cam_3d_distance * 0.0022;
+                        self.editor_cam_3d_target -= right * (d.x * pan_scale);
+                        self.editor_cam_3d_target += up * (d.y * pan_scale);
+                    } else {
+                        let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+                        let just_pressed = ctx.input(|i| i.pointer.primary_pressed());
+                        if let Some(pos) = pointer_pos {
+                            if rect.contains(pos) && just_pressed {
+                                let mut hit_gizmo = false;
+                                if let Some((_orig, px, py, pz)) = gizmo_handles {
+                                    if px.map(|p| (p - pos).length() <= 10.0).unwrap_or(false) {
+                                        self.gizmo_mode = GizmoDragMode::TranslateX;
+                                        self.is_dragging_gizmo = true;
+                                        hit_gizmo = true;
+                                    } else if py.map(|p| (p - pos).length() <= 10.0).unwrap_or(false) {
+                                        self.gizmo_mode = GizmoDragMode::TranslateY;
+                                        self.is_dragging_gizmo = true;
+                                        hit_gizmo = true;
+                                    } else if pz.map(|p| (p - pos).length() <= 10.0).unwrap_or(false) {
+                                        self.gizmo_mode = GizmoDragMode::TranslateZ;
+                                        self.is_dragging_gizmo = true;
+                                        hit_gizmo = true;
+                                    }
+                                }
+                                if !hit_gizmo {
+                                    if let Some(ray) = self.canvas.screen_to_ray_3d(egui_to_canvas_3d(pos)) {
+                                        self.selected_node = find_node_at_ray_3d(&self.tree, ray);
+                                        if self.selected_node.is_some() {
+                                            self.gizmo_mode = GizmoDragMode::TranslateFree;
+                                            self.is_dragging_gizmo = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.is_dragging_gizmo && response.dragged_by(egui::PointerButton::Primary) {
+                            if let Some(sel_id) = self.selected_node {
+                                let d = response.drag_delta();
+                                let move_scale = self.editor_cam_3d_distance * 0.0025;
+                                let cam = self.compute_3d_editor_camera();
+                                let right = Vec3::new(cam.view.cols[0][0], 0.0, cam.view.cols[2][0]).normalized();
+                                let fwd = Vec3::new(-cam.view.cols[0][2], 0.0, -cam.view.cols[2][2]).normalized();
+                                let delta_3d = match self.gizmo_mode {
+                                    GizmoDragMode::TranslateX => Vec3::new(d.x * move_scale, 0.0, 0.0),
+                                    GizmoDragMode::TranslateY => Vec3::new(0.0, -d.y * move_scale, 0.0),
+                                    GizmoDragMode::TranslateZ => Vec3::new(0.0, 0.0, d.x * move_scale),
+                                    _ => right * (d.x * move_scale) - fwd * (d.y * move_scale),
+                                };
+                                let cur = self.tree.get_position_3d(sel_id);
+                                self.tree.set_position_3d(sel_id, cur + delta_3d);
+                                self.tree.update_transforms();
+                            }
+                        }
+                        if ctx.input(|i| i.pointer.any_released()) {
+                            self.is_dragging_gizmo = false;
+                            self.gizmo_mode = GizmoDragMode::None;
+                        }
+                    }
+
+                    if response.hovered() {
+                        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+                        if scroll_y > 0.0 {
+                            self.editor_cam_3d_distance = (self.editor_cam_3d_distance * 0.88).clamp(1.5, 80.0);
+                        } else if scroll_y < 0.0 {
+                            self.editor_cam_3d_distance = (self.editor_cam_3d_distance / 0.88).clamp(1.5, 80.0);
+                        }
+                    }
+                } else if self.dragged_asset.is_none() {
                     // Render Selection Box & Gizmo Handles
                     if let Some(sel_id) = self.selected_node {
                     if let Some(entry) = self.tree.get_entry(sel_id) {
@@ -1687,8 +2246,8 @@ impl eframe::App for EditorApp {
                 }
                 }
 
-                // Zoom: Mouse wheel scroll over viewport
-                if response.hovered() {
+                // Zoom: Mouse wheel scroll over viewport (2D mode)
+                if self.viewport_mode == ViewportMode::Mode2D && response.hovered() {
                     let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
                     if scroll_y > 0.0 {
                         self.editor_camera_zoom = (self.editor_camera_zoom * 1.15).clamp(0.1, 10.0);
@@ -1698,13 +2257,23 @@ impl eframe::App for EditorApp {
                 }
             }
 
-            ui.weak(
-                "Controls: Left-Click to Select/Drag Object | Drag Red/Green Arrow for Axis Lock | Middle-Click Drag to Pan | Mouse Wheel to Zoom",
-            );
+            if self.viewport_mode == ViewportMode::Mode3D {
+                ui.weak(
+                    "3D Controls: Left-Click Select/Drag | Drag R/G/B Handles for X/Y/Z Axis | Right-Drag Orbit | Middle-Drag Pan | Wheel Zoom",
+                );
+            } else {
+                ui.weak(
+                    "Controls: Left-Click to Select/Drag Object | Drag Red/Green Arrow for Axis Lock | Middle-Click Drag to Pan | Mouse Wheel to Zoom",
+                );
+            }
         });
 
         if let Some((dropped_path, world_pos)) = dropped_viewport_asset {
             self.add_sprite2d_with_texture(&dropped_path, world_pos);
+            self.dragged_asset = None;
+        }
+        if let Some((dropped_path, world_pos_3d)) = dropped_viewport_asset_3d {
+            self.add_mesh3d_with_texture(&dropped_path, world_pos_3d);
             self.dragged_asset = None;
         }
 
@@ -1712,9 +2281,9 @@ impl eframe::App for EditorApp {
         if self.file_dialog_mode != FileDialogMode::None {
             let is_save = self.file_dialog_mode == FileDialogMode::Save;
             let title = if is_save {
-                "💾 Save Scene (.nodus)"
+                "Save Scene (.nodus)"
             } else {
-                "📂 Open Scene (.nodus)"
+                "Open Scene (.nodus)"
             };
 
             egui::Window::new(title)
@@ -1769,7 +2338,7 @@ impl eframe::App for EditorApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if is_save {
-                            if ui.button("💾 Save").clicked() {
+                            if ui.button("Save").clicked() {
                                 let mut path = self.file_dialog_path.trim().to_string();
                                 if path.is_empty() {
                                     path = "level.nodus".to_string();
@@ -1783,7 +2352,7 @@ impl eframe::App for EditorApp {
                                     self.file_dialog_mode = FileDialogMode::None;
                                 }
                             }
-                        } else if ui.button("📂 Open").clicked() {
+                        } else if ui.button("Open").clicked() {
                             let path = self.file_dialog_path.trim().to_string();
                             if let Err(e) = self.load_scene_from_path(&path) {
                                 self.set_status(format!("Error opening scene: {}", e));
@@ -1819,10 +2388,10 @@ impl eframe::App for EditorApp {
                                         {
                                             ui.image((thumb.id(), egui::vec2(24.0, 24.0)));
                                         } else {
-                                            ui.label("🖼");
+                                            ui.label("[PNG]");
                                         }
                                     } else {
-                                        ui.label("📄");
+                                        ui.label("[FILE]");
                                     }
                                     ui.vertical(|ui| {
                                         ui.strong(&dragged.name);
@@ -1850,6 +2419,7 @@ fn render_hierarchy_tree(
     node_id: NodeId,
     depth: usize,
     selected: &Option<NodeId>,
+    filter_q: &str,
     action: &mut Option<HierarchyAction>,
 ) {
     let entry = match tree.get_entry(node_id) {
@@ -1865,54 +2435,74 @@ fn render_hierarchy_tree(
             .unwrap_or_else(|| "Node".to_string())
     };
 
-    let icon = match class_name.as_str() {
-        "Camera2D" => "📷",
-        "CharacterBody2D" => "🏃",
-        "Sprite2D" => "🖼",
-        "Label" => "🏷",
-        "Timer" => "⏱",
-        "Area2D" => "⭕",
-        _ => "🔲",
-    };
+    let matches_filter = filter_q.is_empty()
+        || entry.name.to_lowercase().contains(filter_q)
+        || class_name.to_lowercase().contains(filter_q);
 
-    let is_selected = *selected == Some(node_id);
-    let label = format!(
-        "{:indent$}{} {} [{}]",
-        "",
-        icon,
-        entry.name,
-        entry.id.0,
-        indent = depth * 2
-    );
+    if matches_filter {
+        let dot_color = match class_name.as_str() {
+            "Camera2D" | "Camera3D" => Color32::from_rgb(190, 130, 240),
+            "CharacterBody2D" | "CharacterBody3D" => Color32::from_rgb(90, 175, 250),
+            "Sprite2D" | "MeshInstance3D" => Color32::from_rgb(100, 210, 145),
+            "Water3D" => Color32::from_rgb(70, 195, 245),
+            "DirectionalLight3D" | "PointLight3D" => Color32::from_rgb(245, 200, 85),
+            "Collider3D" | "Area2D" | "Area3D" => Color32::from_rgb(235, 135, 85),
+            _ => Color32::from_rgb(150, 160, 175),
+        };
 
-    let response = ui.selectable_label(is_selected, label);
-    if response.clicked() {
-        *action = Some(HierarchyAction::Select(node_id));
-    }
+        let is_selected = *selected == Some(node_id);
+        let response = ui.horizontal(|ui| {
+            ui.add_space((depth * 12) as f32);
+            let (dot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.2, dot_color);
+            let resp = ui.selectable_label(is_selected, &entry.name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(&class_name)
+                        .small()
+                        .color(Color32::from_rgb(120, 130, 148)),
+                );
+            });
+            resp
+        }).inner;
 
-    response.context_menu(|ui| {
-        ui.menu_button("➕ Add Child", |ui| {
-            for cname in registry.registered_classes() {
-                if ui.button(&cname).clicked() {
-                    *action = Some(HierarchyAction::AddChild(node_id, cname));
-                    ui.close_menu();
+        if response.clicked() {
+            *action = Some(HierarchyAction::Select(node_id));
+        }
+
+        response.context_menu(|ui| {
+            ui.menu_button("Add Child", |ui| {
+                for cname in registry.registered_classes() {
+                    if ui.button(&cname).clicked() {
+                        *action = Some(HierarchyAction::AddChild(node_id, cname));
+                        ui.close_menu();
+                    }
                 }
+            });
+            if ui.button("Duplicate").clicked() {
+                *action = Some(HierarchyAction::Duplicate(node_id));
+                ui.close_menu();
+            }
+            if ui.button("Delete").clicked() {
+                *action = Some(HierarchyAction::Delete(node_id));
+                ui.close_menu();
             }
         });
-        if ui.button("📋 Duplicate").clicked() {
-            *action = Some(HierarchyAction::Duplicate(node_id));
-            ui.close_menu();
-        }
-        if ui.button("🗑 Delete").clicked() {
-            *action = Some(HierarchyAction::Delete(node_id));
-            ui.close_menu();
-        }
-    });
+    }
 
     let children = entry.children.clone();
-
     for child_id in children {
-        render_hierarchy_tree(ui, tree, registry, child_id, depth + 1, selected, action);
+        render_hierarchy_tree(
+            ui,
+            tree,
+            registry,
+            child_id,
+            depth + 1,
+            selected,
+            filter_q,
+            action,
+        );
     }
 }
 
@@ -1935,6 +2525,13 @@ fn render_inspector_node(
     let mut local_pos = entry.local_transform.origin;
     let mut local_rot = entry.local_transform.rotation.to_degrees();
     let mut local_scale = entry.local_transform.scale;
+    let mut local_pos_3d = entry.local_transform_3d.position;
+    let mut local_rot_3d = Vec3::new(
+        entry.local_transform_3d.rotation.x.to_degrees(),
+        entry.local_transform_3d.rotation.y.to_degrees(),
+        entry.local_transform_3d.rotation.z.to_degrees(),
+    );
+    let mut local_scale_3d = entry.local_transform_3d.scale;
     let mut z_index = entry.z_index;
     let mut is_visible = entry.is_visible;
 
@@ -1960,49 +2557,92 @@ fn render_inspector_node(
     egui::CollapsingHeader::new("Transform & Display")
         .default_open(true)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Position X:");
-                if ui
-                    .add(egui::DragValue::new(&mut local_pos.x).speed(1.0))
-                    .changed()
-                {
-                    tree.set_position(node_id, local_pos);
-                }
-                ui.label("Y:");
-                if ui
-                    .add(egui::DragValue::new(&mut local_pos.y).speed(1.0))
-                    .changed()
-                {
-                    tree.set_position(node_id, local_pos);
-                }
-            });
+            if is_3d_class(&class_name) {
+                ui.horizontal(|ui| {
+                    ui.label("Pos X");
+                    let cx = ui.add(egui::DragValue::new(&mut local_pos_3d.x).speed(0.05)).changed();
+                    ui.label("Y");
+                    let cy = ui.add(egui::DragValue::new(&mut local_pos_3d.y).speed(0.05)).changed();
+                    ui.label("Z");
+                    let cz = ui.add(egui::DragValue::new(&mut local_pos_3d.z).speed(0.05)).changed();
+                    if cx || cy || cz {
+                        tree.set_position_3d(node_id, local_pos_3d);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Rot X");
+                    let rx = ui.add(egui::DragValue::new(&mut local_rot_3d.x).speed(1.0)).changed();
+                    ui.label("Y");
+                    let ry = ui.add(egui::DragValue::new(&mut local_rot_3d.y).speed(1.0)).changed();
+                    ui.label("Z");
+                    let rz = ui.add(egui::DragValue::new(&mut local_rot_3d.z).speed(1.0)).changed();
+                    if rx || ry || rz {
+                        tree.set_rotation_3d(
+                            node_id,
+                            Vec3::new(
+                                local_rot_3d.x.to_radians(),
+                                local_rot_3d.y.to_radians(),
+                                local_rot_3d.z.to_radians(),
+                            ),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Scale X");
+                    let sx = ui.add(egui::DragValue::new(&mut local_scale_3d.x).speed(0.05)).changed();
+                    ui.label("Y");
+                    let sy = ui.add(egui::DragValue::new(&mut local_scale_3d.y).speed(0.05)).changed();
+                    ui.label("Z");
+                    let sz = ui.add(egui::DragValue::new(&mut local_scale_3d.z).speed(0.05)).changed();
+                    if sx || sy || sz {
+                        tree.set_scale_3d(node_id, local_scale_3d);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Position X:");
+                    if ui
+                        .add(egui::DragValue::new(&mut local_pos.x).speed(1.0))
+                        .changed()
+                    {
+                        tree.set_position(node_id, local_pos);
+                    }
+                    ui.label("Y:");
+                    if ui
+                        .add(egui::DragValue::new(&mut local_pos.y).speed(1.0))
+                        .changed()
+                    {
+                        tree.set_position(node_id, local_pos);
+                    }
+                });
 
-            ui.horizontal(|ui| {
-                ui.label("Rotation (deg):");
-                if ui
-                    .add(egui::DragValue::new(&mut local_rot).speed(1.0))
-                    .changed()
-                {
-                    tree.set_rotation(node_id, local_rot.to_radians());
-                }
-            });
+                ui.horizontal(|ui| {
+                    ui.label("Rotation (deg):");
+                    if ui
+                        .add(egui::DragValue::new(&mut local_rot).speed(1.0))
+                        .changed()
+                    {
+                        tree.set_rotation(node_id, local_rot.to_radians());
+                    }
+                });
 
-            ui.horizontal(|ui| {
-                ui.label("Scale X:");
-                if ui
-                    .add(egui::DragValue::new(&mut local_scale.x).speed(0.05))
-                    .changed()
-                {
-                    tree.set_scale(node_id, local_scale);
-                }
-                ui.label("Y:");
-                if ui
-                    .add(egui::DragValue::new(&mut local_scale.y).speed(0.05))
-                    .changed()
-                {
-                    tree.set_scale(node_id, local_scale);
-                }
-            });
+                ui.horizontal(|ui| {
+                    ui.label("Scale X:");
+                    if ui
+                        .add(egui::DragValue::new(&mut local_scale.x).speed(0.05))
+                        .changed()
+                    {
+                        tree.set_scale(node_id, local_scale);
+                    }
+                    ui.label("Y:");
+                    if ui
+                        .add(egui::DragValue::new(&mut local_scale.y).speed(0.05))
+                        .changed()
+                    {
+                        tree.set_scale(node_id, local_scale);
+                    }
+                });
+            }
 
             ui.horizontal(|ui| {
                 ui.label("Z-Index:");
@@ -2041,11 +2681,11 @@ fn render_inspector_node(
                     let current_path = prop_val.as_string().unwrap_or("").to_string();
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("🖼 Texture Slot").strong());
+                            ui.label(egui::RichText::new("Texture Slot").strong());
                             if !current_path.is_empty()
                                 && ui
-                                    .button("✖ Clear")
-                                    .on_hover_text("Clear texture from this sprite")
+                                    .button("Clear")
+                                    .on_hover_text("Clear texture from this node")
                                     .clicked()
                             {
                                 props_to_set.push((
@@ -2064,7 +2704,7 @@ fn render_inspector_node(
                                 {
                                     ui.image((thumb.id(), egui::vec2(32.0, 32.0)));
                                 } else {
-                                    ui.label("🖼");
+                                    ui.label("[TEX]");
                                 }
                                 ui.vertical(|ui| {
                                     let fname = p
@@ -2122,11 +2762,11 @@ fn render_inspector_node(
                         );
 
                         let msg = if is_drop_active {
-                            "📥 Drop to assign texture"
+                            "Drop to assign texture"
                         } else if has_drag {
                             "Drop PNG here to assign"
                         } else if current_path.is_empty() {
-                            "Drop PNG here from Asset Browser"
+                            "Drop PNG here from Assets"
                         } else {
                             "Drop new PNG here to replace"
                         };
@@ -2161,6 +2801,53 @@ fn render_inspector_node(
                                 ));
                             }
                         });
+                        if class_name == "MeshInstance3D" {
+                            ui.horizontal_wrapped(|ui| {
+                                for (lbl, proc_id) in [
+                                    ("Stone", "proc:stone"),
+                                    ("Crate", "proc:crate"),
+                                    ("Moss", "proc:moss"),
+                                    ("Checker", "proc:checker"),
+                                    ("Lava", "proc:lava"),
+                                    ("Crystal", "proc:crystal"),
+                                    ("Water", "proc:water"),
+                                ] {
+                                    if ui.small_button(lbl).clicked() {
+                                        props_to_set.push((
+                                            "texture_path".to_string(),
+                                            PropValue::String(proc_id.to_string()),
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    continue;
+                }
+
+                if prop_name == "mesh_type" && class_name == "MeshInstance3D" {
+                    let mut cur_mesh = prop_val.as_string().unwrap_or("cube").to_string();
+                    ui.horizontal(|ui| {
+                        ui.label("mesh_type:");
+                        egui::ComboBox::from_id_salt("mesh_type_combo")
+                            .selected_text(&cur_mesh)
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    "cube", "sphere", "plane", "cylinder", "cone", "pyramid",
+                                    "torus", "capsule",
+                                ] {
+                                    if ui.selectable_label(cur_mesh == preset, preset).clicked() {
+                                        props_to_set.push((
+                                            "mesh_type".to_string(),
+                                            PropValue::String(preset.to_string()),
+                                        ));
+                                    }
+                                }
+                            });
+                        if ui.text_edit_singleline(&mut cur_mesh).changed() {
+                            props_to_set
+                                .push(("mesh_type".to_string(), PropValue::String(cur_mesh)));
+                        }
                     });
                     continue;
                 }
@@ -2190,11 +2877,22 @@ fn render_inspector_node(
                         }
                         PropValue::Vec2(mut v) => {
                             ui.label("X");
-                            let cx = ui.add(egui::DragValue::new(&mut v.x).speed(1.0)).changed();
+                            let cx = ui.add(egui::DragValue::new(&mut v.x).speed(0.1)).changed();
                             ui.label("Y");
-                            let cy = ui.add(egui::DragValue::new(&mut v.y).speed(1.0)).changed();
+                            let cy = ui.add(egui::DragValue::new(&mut v.y).speed(0.1)).changed();
                             if cx || cy {
                                 props_to_set.push((prop_name.to_string(), PropValue::Vec2(v)));
+                            }
+                        }
+                        PropValue::Vec3(mut v) => {
+                            ui.label("X");
+                            let cx = ui.add(egui::DragValue::new(&mut v.x).speed(0.1)).changed();
+                            ui.label("Y");
+                            let cy = ui.add(egui::DragValue::new(&mut v.y).speed(0.1)).changed();
+                            ui.label("Z");
+                            let cz = ui.add(egui::DragValue::new(&mut v.z).speed(0.1)).changed();
+                            if cx || cy || cz {
+                                props_to_set.push((prop_name.to_string(), PropValue::Vec3(v)));
                             }
                         }
                         PropValue::Color(c) => {
@@ -2237,14 +2935,54 @@ fn render_inspector_node(
                                 }
                             }
                         },
+                        PropValue::Shape3D(shape) => match shape {
+                            Shape3D::Box { mut half_extents } => {
+                                ui.label("HX");
+                                let cx = ui.add(egui::DragValue::new(&mut half_extents.x).speed(0.05)).changed();
+                                ui.label("HY");
+                                let cy = ui.add(egui::DragValue::new(&mut half_extents.y).speed(0.05)).changed();
+                                ui.label("HZ");
+                                let cz = ui.add(egui::DragValue::new(&mut half_extents.z).speed(0.05)).changed();
+                                if cx || cy || cz {
+                                    props_to_set.push((
+                                        prop_name.to_string(),
+                                        PropValue::Shape3D(Shape3D::Box { half_extents }),
+                                    ));
+                                }
+                            }
+                            Shape3D::Sphere { mut radius } => {
+                                ui.label("R");
+                                if ui.add(egui::DragValue::new(&mut radius).speed(0.05)).changed() {
+                                    props_to_set.push((
+                                        prop_name.to_string(),
+                                        PropValue::Shape3D(Shape3D::Sphere { radius }),
+                                    ));
+                                }
+                            }
+                            Shape3D::Capsule {
+                                mut radius,
+                                mut height,
+                            } => {
+                                ui.label("R");
+                                let cr = ui.add(egui::DragValue::new(&mut radius).speed(0.05)).changed();
+                                ui.label("H");
+                                let ch = ui.add(egui::DragValue::new(&mut height).speed(0.05)).changed();
+                                if cr || ch {
+                                    props_to_set.push((
+                                        prop_name.to_string(),
+                                        PropValue::Shape3D(Shape3D::Capsule { radius, height }),
+                                    ));
+                                }
+                            }
+                        },
                     }
                 });
             }
         });
 
-    // Check if dragged image was dropped anywhere on the Inspector panel for this Sprite2D
+    // Check if dragged image was dropped anywhere on the Inspector panel for this Sprite2D or MeshInstance3D
     if dropped_texture.is_none()
-        && class_name == "Sprite2D"
+        && (class_name == "Sprite2D" || class_name == "MeshInstance3D")
         && ui.input(|i| i.pointer.any_released())
     {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
@@ -2314,6 +3052,113 @@ pub fn create_default_scene() -> SceneTree {
     let hud_id = tree.add_child(root_id, hud).unwrap();
     tree.set_position(hud_id, Vec2::new(8.0, 8.0));
 
+    tree
+}
+
+pub fn get_node_world_aabb_3d(tree: &SceneTree, node_id: NodeId) -> Option<Aabb3D> {
+    let entry = tree.get_entry(node_id)?;
+    if !entry.is_visible {
+        return None;
+    }
+    let pos = entry.global_matrix_3d.translation();
+    let scale = entry.local_transform_3d.scale.abs();
+    let node_ref = entry.node.borrow();
+    let reflect = node_ref.as_reflect()?;
+    if !is_3d_class(reflect.class_name()) {
+        return None;
+    }
+    match reflect.class_name() {
+        "MeshInstance3D" => {
+            let mesh_type = reflect
+                .get_property("mesh_type")
+                .and_then(|v| v.as_string().map(|s| s.to_string()))
+                .unwrap_or_else(|| "cube".to_string());
+            let base_half = if mesh_type == "plane" {
+                Vec3::new(2.0, 0.15, 2.0)
+            } else {
+                Vec3::splat(0.6)
+            };
+            Some(Aabb3D::from_center_half_extents(
+                pos,
+                base_half.mul_elem(scale.max(Vec3::splat(0.2))),
+            ))
+        }
+        "Water3D" => {
+            let size = reflect
+                .get_property("size")
+                .and_then(|v| v.as_vec3())
+                .unwrap_or(Vec3::new(10.0, 1.5, 10.0));
+            Some(Aabb3D::from_center_half_extents(pos, size * 0.5))
+        }
+        "CharacterBody3D" | "Collider3D" | "Area3D" => {
+            if let Some(PropValue::Shape3D(s)) = reflect.get_property("shape") {
+                Some(s.bounding_aabb(pos))
+            } else {
+                Some(Aabb3D::from_center_half_extents(pos, Vec3::splat(0.5)))
+            }
+        }
+        _ => Some(Aabb3D::from_center_half_extents(pos, Vec3::splat(0.4))),
+    }
+}
+
+pub fn find_node_at_ray_3d(tree: &SceneTree, ray: Ray3D) -> Option<NodeId> {
+    let mut best: Option<(NodeId, f32)> = None;
+    for id in tree.get_tree_order() {
+        if let Some(aabb) = get_node_world_aabb_3d(tree, id) {
+            if let Some((t, _)) = ray.intersect_aabb(&aabb) {
+                if best.map(|(_, bt)| t < bt).unwrap_or(true) {
+                    best = Some((id, t));
+                }
+            }
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+pub fn create_default_3d_scene() -> SceneTree {
+    let mut tree = SceneTree::new();
+    let root_id = tree.set_root(Node3D::new("World3D"));
+
+    let sun = DirectionalLight3D::new("Sun");
+    tree.add_child(root_id, sun);
+
+    let mut torch = PointLight3D::new("TorchLight");
+    torch.color = Color::rgb(255, 190, 100);
+    torch.intensity = 1.8;
+    torch.range = 14.0;
+    let torch_id = tree.add_child(root_id, torch).unwrap();
+    tree.set_position_3d(torch_id, Vec3::new(2.5, 2.5, 2.5));
+
+    let mut floor = MeshInstance3D::new("Floor", "plane", Color::WHITE);
+    floor.set_texture_source("proc:moss");
+    floor.material.uv_scale = Vec2::new(4.0, 4.0);
+    let floor_id = tree.add_child(root_id, floor).unwrap();
+    tree.set_scale_3d(floor_id, Vec3::new(3.0, 1.0, 3.0));
+
+    let mut crate_node = MeshInstance3D::new("StoneCrate", "cube", Color::rgb(230, 215, 195));
+    crate_node.set_texture_source("proc:crate");
+    let crate_id = tree.add_child(root_id, crate_node).unwrap();
+    tree.set_position_3d(crate_id, Vec3::new(0.0, 0.5, 0.0));
+
+    let orb = MeshInstance3D::new("CrystalOrb", "sphere", Color::rgb(85, 220, 255));
+    let orb_id = tree.add_child(root_id, orb).unwrap();
+    tree.set_position_3d(orb_id, Vec3::new(-2.2, 0.85, 1.0));
+
+    let pyramid = MeshInstance3D::new("GoldenPyramid", "pyramid", Color::rgb(240, 180, 75));
+    let pyr_id = tree.add_child(root_id, pyramid).unwrap();
+    tree.set_position_3d(pyr_id, Vec3::new(2.2, 0.6, -1.0));
+
+    let water = Water3D::new("LagoonPond", Vec3::new(5.5, 0.4, 5.5));
+    let water_id = tree.add_child(root_id, water).unwrap();
+    tree.set_position_3d(water_id, Vec3::new(0.0, 0.12, 3.8));
+
+    let mut cam = Camera3D::new("GameplayCamera3D");
+    cam.use_look_at = true;
+    cam.look_at_target = Vec3::new(0.0, 0.6, 0.0);
+    let cam_id = tree.add_child(root_id, cam).unwrap();
+    tree.set_position_3d(cam_id, Vec3::new(0.0, 3.2, 7.2));
+
+    tree.update_transforms();
     tree
 }
 
@@ -2502,14 +3347,24 @@ mod tests {
             registry: NodeRegistry::new(),
             play_mode: PlayMode::Stopped,
             baseline_snapshot: None,
+            viewport_mode: ViewportMode::Mode2D,
             editor_camera_offset: Vec2::ZERO,
             editor_camera_zoom: 1.0,
+            editor_cam_3d_target: Vec3::new(0.0, 0.5, 0.0),
+            editor_cam_3d_yaw: 0.62,
+            editor_cam_3d_pitch: 0.42,
+            editor_cam_3d_distance: 10.5,
+            editor_sky: SkySettings::default(),
             use_editor_camera: true,
+            show_grid_3d: true,
+            wireframe_preview: false,
+            pixelated_viewport: true,
             res_mode: ResolutionMode::Res320x240,
             rgba_scratch: vec![0u8; 320 * 240 * 4],
             viewport_texture: None,
             selected_node: None,
             node_counter: 100,
+            hierarchy_search: String::new(),
             gizmo_mode: GizmoDragMode::None,
             is_dragging_gizmo: false,
             file_dialog_mode: FileDialogMode::None,
@@ -2912,5 +3767,79 @@ mod tests {
         // Clean up
         let _ = fs::remove_file(&sub_file);
         let _ = fs::remove_dir(&sub);
+    }
+
+    #[test]
+    fn test_m6_editor_3d_scene_and_camera_isolation() {
+        let mut app = create_test_app();
+        app.new_scene_3d();
+        assert_eq!(app.viewport_mode, ViewportMode::Mode3D);
+        assert!(tree_has_3d_nodes(&app.tree));
+
+        let root_id = app.tree.root_id().unwrap();
+        let cam_id = app
+            .tree
+            .find_node(root_id, "GameplayCamera3D")
+            .expect("GameplayCamera3D exists");
+        let orig_cam_pos = app.tree.get_position_3d(cam_id);
+
+        // Orbit editor 3D camera & render via override
+        app.editor_cam_3d_yaw = 1.4;
+        app.editor_cam_3d_distance = 16.0;
+        let editor_cam = app.compute_3d_editor_camera();
+        app.canvas.set_camera_3d_override(editor_cam);
+        app.canvas.draw_sky_3d(&app.editor_sky);
+        app.tree
+            .draw(&app.input, &app.time, &mut app.signals, &mut app.canvas);
+
+        assert!(app.canvas.render_3d.triangles_drawn > 0);
+        // GameplayCamera3D must remain untouched by editor orbit
+        assert_eq!(app.tree.get_position_3d(cam_id), orig_cam_pos);
+    }
+
+    #[test]
+    fn test_m6_editor_3d_add_duplicate_and_save_load() {
+        let mut app = create_test_app();
+        app.new_scene_3d();
+        let initial_count = app.tree.node_count();
+
+        let mesh_id = app
+            .add_node_by_class("MeshInstance3D")
+            .expect("Add MeshInstance3D");
+        app.tree.set_position_3d(mesh_id, Vec3::new(3.0, 1.25, -2.0));
+        let dup_id = app.duplicate_node(mesh_id).expect("Duplicate 3D node");
+        assert_eq!(app.tree.node_count(), initial_count + 2);
+        assert_eq!(app.tree.get_position_3d(dup_id), Vec3::new(4.5, 1.25, -2.0));
+
+        // Verify Water3D and new HD resolution modes
+        for mode in [
+            ResolutionMode::Res800x450,
+            ResolutionMode::Res960x540,
+            ResolutionMode::Res1280x720,
+            ResolutionMode::Res1600x900,
+            ResolutionMode::Res1920x1080,
+        ] {
+            app.set_resolution(mode);
+            let (ew, eh) = mode.dimensions();
+            assert_eq!(app.canvas.width, ew);
+            assert_eq!(app.canvas.height, eh);
+            assert_eq!(app.canvas.depth_buffer.len(), ew * eh);
+        }
+
+        let water_id = app.add_node_by_class("Water3D").expect("Add Water3D");
+        assert!(app.tree.get_entry(water_id).is_some());
+
+        let temp_path = "target/m6_test_scene_3d.nodus";
+        app.save_scene_to_path(temp_path).expect("Save 3D scene");
+        assert!(Path::new(temp_path).exists());
+
+        let mut loaded_app = create_test_app();
+        loaded_app
+            .load_scene_from_path(temp_path)
+            .expect("Load 3D scene");
+        assert_eq!(loaded_app.viewport_mode, ViewportMode::Mode3D);
+        assert_eq!(loaded_app.tree.node_count(), app.tree.node_count());
+
+        let _ = fs::remove_file(temp_path);
     }
 }

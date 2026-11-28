@@ -24,6 +24,10 @@ name = "nodus"
 path = "src/main.rs"
 
 [[bin]]
+name = "nodus-3d"
+path = "src/bin/game_3d.rs"
+
+[[bin]]
 name = "nodus-editor"
 path = "src/bin/editor.rs"
 required-features = ["editor"]
@@ -34,3 +38,9 @@ path = "src/lib.rs"
 
 [patch.crates-io]
 minifb = { path = "crates/minifb" }
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,4 +1,5 @@
 use super::font::get_glyph;
+use super::renderer3d::Render3DState;
 use super::texture::Texture;
 use crate::math::{Rect2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -73,9 +74,12 @@ pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub buffer: Vec<u32>,
+    pub depth_buffer: Vec<f32>,
     pub camera_offset: Vec2,
     pub camera_zoom: f32,
     pub camera_override: Option<(Vec2, f32)>,
+    pub render_3d: Render3DState,
+    pub pending_resize: Option<(usize, usize)>,
 }
 
 impl Canvas {
@@ -84,10 +88,23 @@ impl Canvas {
             width,
             height,
             buffer: vec![0; width * height],
+            depth_buffer: vec![f32::INFINITY; width * height],
             camera_offset: Vec2::ZERO,
             camera_zoom: 1.0,
             camera_override: None,
+            render_3d: Render3DState::default(),
+            pending_resize: None,
         }
+    }
+
+    pub fn request_resize(&mut self, width: usize, height: usize) {
+        if width > 0 && height > 0 && (width != self.width || height != self.height) {
+            self.pending_resize = Some((width, height));
+        }
+    }
+
+    pub fn take_pending_resize(&mut self) -> Option<(usize, usize)> {
+        self.pending_resize.take()
     }
 
     pub fn set_camera_override(&mut self, offset: Vec2, zoom: f32) {
@@ -104,6 +121,8 @@ impl Canvas {
         self.width = width;
         self.height = height;
         self.buffer.resize(width * height, 0);
+        self.depth_buffer.resize(width * height, f32::INFINITY);
+        self.depth_buffer.fill(f32::INFINITY);
     }
 
     #[inline]
@@ -135,6 +154,8 @@ impl Canvas {
     pub fn clear(&mut self, color: Color) {
         let val = color.to_u32();
         self.buffer.fill(val);
+        self.depth_buffer.fill(f32::INFINITY);
+        self.render_3d.triangles_drawn = 0;
     }
 
     #[inline]
@@ -351,6 +372,79 @@ impl Canvas {
 
                 self.set_pixel(dx, dy, Color::rgba(r, g, b, a));
             }
+        }
+    }
+
+    pub fn draw_text_shadow(
+        &mut self,
+        text: &str,
+        position: Vec2,
+        color: Color,
+        shadow: Color,
+        scale: usize,
+    ) {
+        let s = scale.max(1) as f32;
+        self.draw_text(text, position + Vec2::new(s, s), shadow, scale);
+        self.draw_text(text, position, color, scale);
+    }
+
+    pub fn draw_panel(&mut self, rect: Rect2, bg: Color, border: Color) {
+        self.draw_rect(rect, bg, true);
+        self.draw_rect(rect, border, false);
+    }
+
+    pub fn draw_bar(
+        &mut self,
+        rect: Rect2,
+        ratio: f32,
+        fill: Color,
+        track: Color,
+        border: Color,
+    ) {
+        self.draw_rect(rect, track, true);
+        let r = ratio.clamp(0.0, 1.0);
+        let inner_w = (rect.size.x - 2.0).max(0.0) * r;
+        let inner_h = (rect.size.y - 2.0).max(0.0);
+        if inner_w >= 1.0 && inner_h >= 1.0 {
+            self.draw_rect(
+                Rect2::from_xywh(rect.position.x + 1.0, rect.position.y + 1.0, inner_w, inner_h),
+                fill,
+                true,
+            );
+            if inner_h >= 3.0 {
+                let hi = Color::rgba(
+                    fill.r.saturating_add(40),
+                    fill.g.saturating_add(40),
+                    fill.b.saturating_add(40),
+                    fill.a,
+                );
+                self.draw_rect(
+                    Rect2::from_xywh(rect.position.x + 1.0, rect.position.y + 1.0, inner_w, 1.0),
+                    hi,
+                    true,
+                );
+            }
+        }
+        self.draw_rect(rect, border, false);
+    }
+
+    pub fn apply_tint_overlay(&mut self, color: Color) {
+        if color.a == 0 || self.buffer.is_empty() {
+            return;
+        }
+        let a = color.a as u32;
+        let inv_a = 255 - a;
+        let tr = color.r as u32 * a;
+        let tg = color.g as u32 * a;
+        let tb = color.b as u32 * a;
+        for px in &mut self.buffer {
+            let r = (*px >> 16) & 0xFF;
+            let g = (*px >> 8) & 0xFF;
+            let b = *px & 0xFF;
+            let nr = (tr + r * inv_a) >> 8;
+            let ng = (tg + g * inv_a) >> 8;
+            let nb = (tb + b * inv_a) >> 8;
+            *px = (nr << 16) | (ng << 8) | nb;
         }
     }
 }

@@ -1,5 +1,5 @@
-use crate::math::Vec2;
-use crate::physics::Shape2D;
+use crate::math::{Vec2, Vec3};
+use crate::physics::{Shape2D, Shape3D};
 use crate::render::Color;
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +10,10 @@ pub enum PropType {
     String,
     Bool,
     Vec2,
+    Vec3,
     Color,
     Shape,
+    Shape3D,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,8 +23,10 @@ pub enum PropValue {
     String(String),
     Bool(bool),
     Vec2(Vec2),
+    Vec3(Vec3),
     Color(Color),
     Shape(Shape2D),
+    Shape3D(Shape3D),
 }
 
 impl PropValue {
@@ -33,8 +37,10 @@ impl PropValue {
             PropValue::String(_) => PropType::String,
             PropValue::Bool(_) => PropType::Bool,
             PropValue::Vec2(_) => PropType::Vec2,
+            PropValue::Vec3(_) => PropType::Vec3,
             PropValue::Color(_) => PropType::Color,
             PropValue::Shape(_) => PropType::Shape,
+            PropValue::Shape3D(_) => PropType::Shape3D,
         }
     }
 
@@ -73,6 +79,13 @@ impl PropValue {
         }
     }
 
+    pub fn as_vec3(&self) -> Option<Vec3> {
+        match self {
+            PropValue::Vec3(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     pub fn as_color(&self) -> Option<Color> {
         match self {
             PropValue::Color(v) => Some(*v),
@@ -83,6 +96,13 @@ impl PropValue {
     pub fn as_shape(&self) -> Option<Shape2D> {
         match self {
             PropValue::Shape(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_shape_3d(&self) -> Option<Shape3D> {
+        match self {
+            PropValue::Shape3D(v) => Some(*v),
             _ => None,
         }
     }
